@@ -23,7 +23,7 @@ import (
 // application data. The server here is an in-process crypto/tls echo server
 // using a freshly generated CA, so the example is self-contained.
 func Example() {
-	srv := newExampleServer()
+	srv := newExampleServer(stdtls.NoClientCert)
 	defer srv.Close()
 
 	d := &gostls.Dialer{
@@ -66,6 +66,45 @@ func Example() {
 	fmt.Printf("server echoed: %s\n", buf)
 
 	// Output: server echoed: ping
+}
+
+// ExampleConn_ConnectionState authenticates the client with a certificate and
+// confirms afterwards that the server really asked for it. A server that does
+// not ask gets no certificate, and the handshake succeeds all the same; only
+// ClientCertificateSent tells the two outcomes apart.
+func ExampleConn_ConnectionState() {
+	srv := newExampleServer(stdtls.RequireAnyClientCert)
+	defer srv.Close()
+
+	// A self-signed RSA client certificate; Config.Certificates lists the other
+	// key types it accepts.
+	clientKey := testutil.Must(rsa.GenerateKey(rand.Reader, 2048))
+	clientTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "example client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	clientDER := testutil.Must(
+		x509.CreateCertificate(rand.Reader, clientTmpl, clientTmpl, &clientKey.PublicKey, clientKey),
+	)
+
+	conn, err := gostls.Dial("tcp", srv.Addr, &gostls.Config{
+		RootCAPEMs:   [][]byte{srv.CACertPEM},
+		ServerName:   "test.example.com",
+		Certificates: []gostls.Certificate{{Certificate: [][]byte{clientDER}, PrivateKey: clientKey}},
+	})
+	if err != nil {
+		fmt.Println("dial:", err)
+
+		return
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	fmt.Println("client certificate sent:", conn.ConnectionState().ClientCertificateSent)
+
+	// Output: client certificate sent: true
 }
 
 // ExampleConfig_cipherSuites shows how to request a specific cipher suite —
@@ -143,9 +182,10 @@ type exampleServer struct {
 func (s *exampleServer) Close() { _ = s.listener.Close() }
 
 // newExampleServer generates a CA + leaf certificate for "test.example.com"
-// and starts a TLS 1.2 listener that echoes whatever it receives. It panics on
-// any error (via testutil.Must), which is acceptable for an example.
-func newExampleServer() *exampleServer {
+// and starts a TLS 1.2 listener that echoes whatever it receives, asking for a
+// client certificate as clientAuth says. It panics on any error (via
+// testutil.Must), which is acceptable for an example.
+func newExampleServer(clientAuth stdtls.ClientAuthType) *exampleServer {
 	caKey := testutil.Must(rsa.GenerateKey(rand.Reader, 2048))
 
 	caTmpl := &x509.Certificate{
@@ -181,6 +221,7 @@ func newExampleServer() *exampleServer {
 			Certificate: [][]byte{leafDER},
 			PrivateKey:  leafKey,
 		}},
+		ClientAuth: clientAuth,
 		MinVersion: stdtls.VersionTLS12,
 		MaxVersion: stdtls.VersionTLS12,
 	}

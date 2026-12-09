@@ -30,7 +30,8 @@ var (
 	errRootCAPEMNoCerts = errors.New("tls: RootCAPEMs: no CERTIFICATE blocks found")
 	// errCertUnsupportedKeyType is wrapped with cert index and key type.
 	errCertUnsupportedKeyType = errors.New(
-		"tls: Certificates: PrivateKey has unsupported type; want *rsa.PrivateKey or *ecdsa.PrivateKey",
+		"tls: Certificates: PrivateKey has unsupported type; want *rsa.PrivateKey, *ecdsa.PrivateKey, " +
+			"or a crypto.Signer for a GOST R 34.10-2012 256-bit leaf",
 	)
 	// errCertEmptyChain is wrapped with the cert index.
 	errCertEmptyChain = errors.New("tls: Certificates: Certificate chain is empty")
@@ -116,11 +117,21 @@ type Config struct {
 	// authentication. When the server sends a CertificateRequest during the
 	// handshake, the first entry in this slice is offered, chain included. If
 	// the server's requested signature algorithms do not include any algorithm
-	// supported by the key, an empty Certificate message is sent (which is
-	// valid per RFC 5246).
+	// supported by an RSA or ECDSA key, an empty Certificate message is sent
+	// (which is valid per RFC 5246). A GOST key in the same situation fails the
+	// handshake instead: the caller configured GOST authentication on purpose,
+	// and an anonymous connection would hide that it did not happen.
 	//
-	// Each Certificate.PrivateKey must be *rsa.PrivateKey or *ecdsa.PrivateKey;
-	// any other type causes Handshake() to return a hard error. So does an
+	// Certificate.PrivateKey must be *rsa.PrivateKey or *ecdsa.PrivateKey,
+	// unless the leaf carries a GOST R 34.10-2012 256-bit public key. Then it may
+	// be any crypto.Signer, so that the key can live outside the process (a
+	// token, a key store), and Sign is called as follows: digest is the 32-byte
+	// Streebog-256 hash exactly as hash.Hash.Sum returns it, opts is
+	// crypto.Hash(0), and the result must be the 64-byte signature in the form
+	// X.509 certificates use, s || r, each half big-endian. Turning it into
+	// the byte order a TLS message carries is this package's job.
+	//
+	// Any other key type causes Handshake() to return a hard error. So does an
 	// empty Certificate chain or an empty entry within it.
 	Certificates []Certificate
 
@@ -368,7 +379,8 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 // []handshake.ClientCertificate.
 //
 // Validation rules (hard errors — fail loud at handshake start):
-//   - PrivateKey must be *rsa.PrivateKey or *ecdsa.PrivateKey.
+//   - PrivateKey must be *rsa.PrivateKey or *ecdsa.PrivateKey, or any
+//     crypto.Signer when the leaf carries a GOST R 34.10-2012 256-bit key.
 //   - Certificate must hold at least one entry, and every entry must be
 //     non-empty. The chain is what gets placed on the wire; a pre-populated
 //     Leaf is auxiliary metadata and does not substitute for the DER bytes.
@@ -385,11 +397,8 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 
 	result := make([]handshake.ClientCertificate, 0, len(c.Certificates))
 	for i, cert := range c.Certificates {
-		// Validate key type.
-		switch cert.PrivateKey.(type) {
-		case *rsa.PrivateKey, *ecdsa.PrivateKey:
-			// OK.
-		default:
+		gost256 := leafHasGOST256Key(cert.Certificate)
+		if !keySupported(cert.PrivateKey, gost256) {
 			return nil, fmt.Errorf(
 				"tls: Certificates[%d].PrivateKey type %T: %w", i, cert.PrivateKey, errCertUnsupportedKeyType,
 			)
@@ -423,8 +432,43 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 		result = append(result, handshake.ClientCertificate{
 			RawChain:   cert.Certificate,
 			PrivateKey: cert.PrivateKey,
+			GOST256:    gost256,
 		})
 	}
 
 	return result, nil
+}
+
+// keySupported reports whether key can sign CertificateVerify for a leaf of the
+// given kind. A GOST key is accepted as any crypto.Signer because this package
+// has no GOST private key type of its own to ask for.
+func keySupported(key crypto.PrivateKey, gost256 bool) bool {
+	if gost256 {
+		_, ok := key.(crypto.Signer)
+
+		return ok
+	}
+
+	switch key.(type) {
+	case *rsa.PrivateKey, *ecdsa.PrivateKey:
+		return true
+	default:
+		return false
+	}
+}
+
+// leafHasGOST256Key reports whether the leaf of chain carries a GOST R 34.10-2012
+// 256-bit key. A parse failure means "not a GOST key this path handles", not an
+// error: x509gost is stricter than crypto/x509 and rejects, for example, a GOST
+// signature over an RSA key, which is a legal client certificate that has
+// always been accepted with an *rsa.PrivateKey. Whether the chain parses at all
+// is checked separately, with crypto/x509.
+func leafHasGOST256Key(chain [][]byte) bool {
+	if len(chain) == 0 || len(chain[0]) == 0 {
+		return false
+	}
+
+	leaf, err := x509gost.ParseCertificate(chain[0])
+
+	return err == nil && leaf.HasGOSTPubKey && leaf.GOSTAlgo == x509gost.AlgoR341012_256
 }

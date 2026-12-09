@@ -1,6 +1,7 @@
 package gostls_test
 
 import (
+	"crypto/tls"
 	"net"
 	"testing"
 
@@ -77,6 +78,33 @@ func TestConnectionState_AfterHandshake(t *testing.T) {
 			len(state.GOSTPeerCertificates), len(state.PeerCertificates),
 		)
 	}
+
+	if state.ClientCertificateSent {
+		t.Error("ClientCertificateSent = true, but the server never asked for a certificate")
+	}
+}
+
+// TestConnectionState_ClientCertificateSent checks that a client certificate
+// the server required and received is reported as sent.
+func TestConnectionState_ClientCertificateSent(t *testing.T) {
+	t.Parallel()
+
+	ln := startStdlibTLSServer(t, func(cfg *tls.Config) { cfg.ClientAuth = tls.RequireAnyClientCert })
+
+	defer func() { _ = ln.Close() }()
+
+	clientKey, clientDER, _ := newTestClientRSACert(t)
+
+	conn, err := gostls.Dial("tcp", ln.Addr().String(), &gostls.Config{
+		RootCAs:      rootCAsForTest(t),
+		ServerName:   "test.example.com",
+		Certificates: []gostls.Certificate{{Certificate: [][]byte{clientDER}, PrivateKey: clientKey}},
+	})
+	testutil.NoErr(t, err, "Dial")
+
+	defer func() { _ = conn.Close() }()
+
+	testutil.Ok(t, conn.ConnectionState().ClientCertificateSent, "ClientCertificateSent")
 }
 
 // TestConnectionState_BeforeHandshake checks that the state is readable on a

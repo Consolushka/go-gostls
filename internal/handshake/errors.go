@@ -142,6 +142,14 @@ var (
 	errGOST2018UnexpectedID = errors.New("tls: GOST 2018 key exchange: unexpected suite ID")
 )
 
+// GOST client authentication errors.
+var (
+	errNoGOSTSigAlg = errors.New(
+		"tls: server requested no signature algorithm the GOST client certificate can sign with",
+	)
+	errGOSTSignatureLen = errors.New("tls: CertificateVerify: GOST signer returned a signature of the wrong length")
+)
+
 // cert_gost.go errors.
 var (
 	errGOSTRootsWrongType         = errors.New("tls: ClientParams.GOSTRoots has wrong type")

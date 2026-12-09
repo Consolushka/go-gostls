@@ -9,9 +9,29 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `ConnectionState.ClientCertificateSent` reports whether the server asked
+  for a client certificate and got one, with its CertificateVerify. A server
+  that does not ask, or an empty Certificate sent for lack of a common
+  signature algorithm, leaves the handshake successful either way; the field
+  is how a caller tells "authenticated" from "let in anonymously".
+- Client authentication with a GOST R 34.10-2012 256-bit key. When the leaf in
+  `Config.Certificates` carries such a key, `PrivateKey` may be any
+  `crypto.Signer`, so the key can stay in a token or key store; the signing
+  contract is documented on `Config.Certificates`. CertificateVerify is signed
+  with `0x0840` (RFC 9189) or, for servers that request only it, the pre-RFC
+  `0xEEEE`. The ClientHello offer is unchanged. If the server requests neither
+  code, the handshake fails instead of continuing without the certificate.
+
 ### Changed
 
 ### Fixed
+
+- The GOST key transport (suites `0x0081`, `0xFF85`, `0xC102`) took its UKM
+  from the first eight bytes of `client_random`. RFC 9189 §4.2.4.2 and OpenSSL
+  derive it from both hello randoms: the first eight bytes of the suite hash
+  over `client_random | server_random`. A server that reads the UKM from
+  ClientKeyExchange, as OpenSSL with gost-engine does, accepted either value;
+  one that computes it itself failed the handshake.
 
 ## [v0.1.1] - 2026-10-30
 
