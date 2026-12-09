@@ -95,8 +95,8 @@ func TestLookupSuiteByName_Unknown(t *testing.T) {
 // startStdlibTLSServer starts a crypto/tls TLS 1.2 server using the shared
 // test fixtures (testCACert, testServerKey, testServerCertDER). The server
 // echoes every ApplicationData record it receives. The caller must call
-// l.Close() when done.
-func startStdlibTLSServer(t *testing.T) net.Listener {
+// l.Close() when done. Each option adjusts the server config before it starts.
+func startStdlibTLSServer(t *testing.T, options ...func(*tls.Config)) net.Listener {
 	t.Helper()
 	initTestFixtures(t)
 
@@ -111,6 +111,10 @@ func startStdlibTLSServer(t *testing.T) net.Listener {
 		Certificates: []tls.Certificate{tlsCert},
 		MinVersion:   tls.VersionTLS12,
 		MaxVersion:   tls.VersionTLS12,
+	}
+
+	for _, option := range options {
+		option(cfg)
 	}
 
 	lc := &net.ListenConfig{}

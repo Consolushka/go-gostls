@@ -221,6 +221,10 @@ func TestGOSTEngineInterop(t *testing.T) {
 
 			defer func() { _ = conn.Close() }()
 
+			state := conn.(*gostls.Conn).ConnectionState() //nolint:forcetypeassert // Dialer always returns *Conn.
+			testutil.Equal(t, state.CipherSuite, sc.gostlsSuiteID, "negotiated suite")
+			testutil.NotOk(t, state.ClientCertificateSent, "ClientCertificateSent without a CertificateRequest")
+
 			// Round-trip application data over the GOST channel.
 			_, err = conn.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
 			testutil.NoErr(t, err, "write")

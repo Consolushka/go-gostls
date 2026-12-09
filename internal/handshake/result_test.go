@@ -197,3 +197,12 @@ func TestResult_ReportsSuite(t *testing.T) {
 		t.Errorf("SuiteID = %d, want %d", res.SuiteID, want.ID)
 	}
 }
+
+// TestResult_ReportsClientCertificateSent checks that Result carries whether a
+// client certificate went out, in both directions.
+func TestResult_ReportsClientCertificateSent(t *testing.T) {
+	t.Parallel()
+
+	testutil.Ok(t, (&ClientState{clientCertSent: true}).Result().ClientCertificateSent, "sent")
+	testutil.NotOk(t, (&ClientState{}).Result().ClientCertificateSent, "not sent")
+}

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `ConnectionState.ClientCertificateSent` reports whether the server asked
+  for a client certificate and got one, with its CertificateVerify. A server
+  that does not ask, or an empty Certificate sent for lack of a common
+  signature algorithm, leaves the handshake successful either way; the field
+  is how a caller tells "authenticated" from "let in anonymously".
+
 ### Changed
 
 ### Fixed
