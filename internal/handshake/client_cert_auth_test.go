@@ -13,6 +13,7 @@ package handshake
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -21,10 +22,16 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
+
+	gost "github.com/tarantool/go-gostcrypto"
 
 	"github.com/tarantool/go-gostls/internal/record"
 	"github.com/tarantool/go-gostls/internal/suites"
@@ -781,4 +788,307 @@ func TestFatal_FlushesQueuedFlight(t *testing.T) {
 	testutil.Len(t, types, 2, "records written")
 	testutil.Equal(t, types[0], record.ContentTypeHandshake, "first record (queued Certificate)")
 	testutil.Equal(t, types[1], record.ContentTypeAlert, "second record (alert)")
+}
+
+// -----------------------------------------------------------------------
+// GOST R 34.10-2012 256-bit client key
+// -----------------------------------------------------------------------.
+
+var (
+	sigAlgGOST0840 = SigAndHash{Hash: 0x08, Sig: 0x40} // gostr34102012_256, RFC 9189.
+	sigAlgGOSTEEEE = SigAndHash{Hash: 0xEE, Sig: 0xEE} // pre-RFC 256-bit code.
+	sigAlgGOSTEDED = SigAndHash{Hash: 0xED, Sig: 0xED} // GOST R 34.10-2001.
+	sigAlgGOSTEFEF = SigAndHash{Hash: 0xEF, Sig: 0xEF} // pre-RFC 512-bit code.
+	sigAlgGOST0841 = SigAndHash{Hash: 0x08, Sig: 0x41} // gostr34102012_512, RFC 9189.
+	sigAlgRSA256   = SigAndHash{Hash: 0x04, Sig: 0x01}
+	sigAlgECDSA256 = SigAndHash{Hash: 0x04, Sig: 0x03}
+)
+
+// gostTestCurve is the curve gost-engine uses for `-pkeyopt paramset:A`.
+func gostTestCurve(t *testing.T) *gost.Curve {
+	t.Helper()
+
+	curve, err := gost.CurveByOID(asn1.ObjectIdentifier{1, 2, 643, 2, 2, 35, 1})
+	testutil.NoErr(t, err, "CurveByOID")
+
+	return curve
+}
+
+// newTestGOSTSigner returns a fresh GOST R 34.10-2012 256-bit key on curve.
+func newTestGOSTSigner(t *testing.T, curve *gost.Curve) *testutil.GOSTSigner {
+	t.Helper()
+
+	prv, _, err := gost.GenerateEphemeralKey(curve, rand.Reader)
+	testutil.NoErr(t, err, "GenerateEphemeralKey")
+
+	signer, err := testutil.NewGOSTSigner(curve, prv)
+	testutil.NoErr(t, err, "NewGOSTSigner")
+
+	return signer
+}
+
+// stubSigner is a crypto.Signer that returns a fixed result, for the error
+// paths a real key cannot reach.
+type stubSigner struct {
+	sig []byte
+	err error
+}
+
+func (s stubSigner) Public() crypto.PublicKey { return nil }
+
+func (s stubSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) { return s.sig, s.err }
+
+// TestSelectClientSigAlg_GOST256 checks which code a GOST key signs with. The
+// RFC 9189 code wins when the server offers both; some deployed servers list
+// only the pre-RFC codes, and the 256-bit one of those must be found among
+// them.
+func TestSelectClientSigAlg_GOST256(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		server []SigAndHash
+		want   SigAndHash
+		wantOK bool
+	}{
+		{"both codes", []SigAndHash{sigAlgGOSTEEEE, sigAlgGOST0840}, sigAlgGOST0840, true},
+		{
+			"pre-RFC codes only",
+			[]SigAndHash{sigAlgRSA256, sigAlgGOSTEDED, sigAlgGOSTEEEE, sigAlgGOSTEFEF},
+			sigAlgGOSTEEEE, true,
+		},
+		{
+			"no 256-bit GOST code",
+			[]SigAndHash{sigAlgRSA256, sigAlgECDSA256, sigAlgGOSTEDED, sigAlgGOSTEFEF, sigAlgGOST0841},
+			SigAndHash{}, false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := newMinimalClientState(
+				[]ClientCertificate{{PrivateKey: stubSigner{}, GOST256: true}}, tt.server,
+			)
+
+			alg, ok := c.selectClientSigAlg()
+			testutil.Equal(t, ok, tt.wantOK, "selectClientSigAlg ok")
+			testutil.Equal(t, alg, tt.want, "selectClientSigAlg alg")
+		})
+	}
+}
+
+// TestSelectClientSigAlg_NonGOSTKeyIgnoresGOSTCodes checks that RSA and ECDSA
+// keys choose exactly as before when the server lists GOST codes too, and still
+// find nothing when it lists only GOST codes.
+func TestSelectClientSigAlg_NonGOSTKeyIgnoresGOSTCodes(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, _, _ := newTestRSACert(t)
+	ecKey, _ := newTestECDSACert(t)
+	gostOnly := []SigAndHash{sigAlgGOST0840, sigAlgGOSTEEEE, sigAlgGOSTEFEF}
+
+	tests := []struct {
+		name   string
+		key    crypto.PrivateKey
+		server []SigAndHash
+		want   SigAndHash
+		wantOK bool
+	}{
+		{"RSA, mixed", rsaKey, append([]SigAndHash{sigAlgECDSA256, sigAlgRSA256}, gostOnly...), sigAlgRSA256, true},
+		{"ECDSA, mixed", ecKey, append(slices.Clone(gostOnly), sigAlgRSA256, sigAlgECDSA256), sigAlgECDSA256, true},
+		{"RSA, GOST only", rsaKey, gostOnly, SigAndHash{}, false},
+		{"ECDSA, GOST only", ecKey, gostOnly, SigAndHash{}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := newMinimalClientState([]ClientCertificate{{PrivateKey: tt.key}}, tt.server)
+
+			alg, ok := c.selectClientSigAlg()
+			testutil.Equal(t, ok, tt.wantOK, "selectClientSigAlg ok")
+			testutil.Equal(t, alg, tt.want, "selectClientSigAlg alg")
+		})
+	}
+}
+
+// TestSendClientCertificate_NonGOSTKeyGOSTOnlyServer checks that an RSA key
+// still answers a GOST-only request with an empty Certificate, as before.
+func TestSendClientCertificate_NonGOSTKeyGOSTOnlyServer(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, _, der := newTestRSACert(t)
+	layer, w := makeRecordLayerWithCapture()
+
+	c := &ClientState{
+		params: ClientParams{
+			Certificates: []ClientCertificate{{RawChain: [][]byte{der}, PrivateKey: rsaKey}},
+		},
+		layer:      layer,
+		transcript: NewTranscript(),
+		certReq:    &CertificateRequest{SupportedSignatureAlgs: []SigAndHash{sigAlgGOST0840, sigAlgGOSTEEEE}},
+	}
+
+	sent, err := c.sendClientCertificate()
+	testutil.NoErr(t, err, "sendClientCertificate")
+	testutil.NotOk(t, sent, "sent")
+
+	want, err := MarshalMessage(&Certificate{})
+	testutil.NoErr(t, err, "MarshalMessage(empty Certificate)")
+	testutil.EqualBytes(t, w.Bytes()[5:], want, "record payload")
+}
+
+// TestSendClientCertificate_GOST256NoCommonAlg checks that a GOST key the
+// server cannot accept fails the handshake rather than going anonymous: the
+// only record on the wire is the alert, no empty Certificate precedes it.
+func TestSendClientCertificate_GOST256NoCommonAlg(t *testing.T) {
+	t.Parallel()
+
+	layer, w := makeRecordLayerWithCapture()
+
+	c := &ClientState{
+		params: ClientParams{
+			Certificates: []ClientCertificate{{RawChain: [][]byte{{0x30}}, PrivateKey: stubSigner{}, GOST256: true}},
+		},
+		layer:      layer,
+		transcript: NewTranscript(),
+		certReq:    &CertificateRequest{SupportedSignatureAlgs: []SigAndHash{sigAlgRSA256, sigAlgGOSTEFEF}},
+	}
+
+	sent, err := c.sendClientCertificate()
+	testutil.ErrIs(t, err, errNoGOSTSigAlg, "sendClientCertificate")
+	testutil.NotOk(t, sent, "sent")
+
+	written := w.Bytes()
+	testutil.MinLen(t, written, 7, "alert record")
+	testutil.Equal(t, written[0], record.ContentTypeAlert, "record type")
+	testutil.Equal(t, written[6], record.AlertHandshakeFailure, "alert description")
+	testutil.Len(t, written, 7, "bytes written")
+}
+
+// TestSendCertificateVerify_GOST256 checks the GOST CertificateVerify: the
+// chosen code, 64 bytes, and a signature over the Streebog-256 transcript hash
+// that verifies once its TLS byte order is undone.
+func TestSendCertificateVerify_GOST256(t *testing.T) {
+	t.Parallel()
+
+	curve := gostTestCurve(t)
+	signer := newTestGOSTSigner(t, curve)
+	layer, w := makeRecordLayerWithCapture()
+
+	transcript := []byte("fake transcript data for testing")
+	tr := NewTranscript()
+	tr.Write(transcript)
+
+	c := &ClientState{
+		params: ClientParams{
+			Rand:         rand.Reader,
+			Certificates: []ClientCertificate{{PrivateKey: signer, GOST256: true}},
+		},
+		layer:      layer,
+		transcript: tr,
+	}
+
+	testutil.NoErr(t, c.sendCertificateVerify(sigAlgGOSTEEEE), "sendCertificateVerify")
+
+	written := w.Bytes()
+	testutil.MinLen(t, written, 5, "record header")
+
+	msg, _, err := ParseMessage(written[5:])
+	testutil.NoErr(t, err, "parse CertificateVerify")
+
+	cv, ok := msg.(*CertificateVerify)
+	testutil.Ok(t, ok, fmt.Sprintf("ParseMessage: got %T, want *CertificateVerify", msg))
+	testutil.Equal(t, cv.Algorithm, sigAlgGOSTEEEE, "algorithm")
+	testutil.Len(t, cv.Signature, 64, "signature")
+
+	h := gost.NewStreebog256Hash()
+	h.Write(transcript)
+
+	digest := h.Sum(nil)
+	slices.Reverse(digest)
+
+	sig := slices.Clone(cv.Signature)
+	slices.Reverse(sig)
+
+	pub, ok := signer.Public().([]byte)
+	testutil.Ok(t, ok, "Public returns []byte")
+
+	valid, err := gost.VerifyDigestOnCurve(curve, pub, digest, sig)
+	testutil.NoErr(t, err, "VerifyDigestOnCurve")
+	testutil.Ok(t, valid, "CertificateVerify signature verifies")
+}
+
+// TestSendCertificateVerify_GOST256Errors covers the ways a caller's GOST key
+// can let the handshake down. Each must fail it, not send a bad signature.
+func TestSendCertificateVerify_GOST256Errors(t *testing.T) {
+	t.Parallel()
+
+	signErr := errors.New("token removed")
+
+	tests := []struct {
+		name string
+		key  crypto.PrivateKey
+		want error
+	}{
+		{"not a crypto.Signer", struct{}{}, errUnsupportedKeyType},
+		{"Sign fails", stubSigner{err: signErr}, signErr},
+		{"short signature", stubSigner{sig: make([]byte, 63)}, errGOSTSignatureLen},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			layer, w := makeRecordLayerWithCapture()
+
+			c := &ClientState{
+				params: ClientParams{
+					Rand:         rand.Reader,
+					Certificates: []ClientCertificate{{PrivateKey: tt.key, GOST256: true}},
+				},
+				layer:      layer,
+				transcript: NewTranscript(),
+			}
+
+			err := c.sendCertificateVerify(sigAlgGOST0840)
+			testutil.ErrIs(t, err, tt.want, "sendCertificateVerify")
+
+			written := w.Bytes()
+			testutil.MinLen(t, written, 1, "alert record")
+			testutil.Equal(t, written[0], record.ContentTypeAlert, "only an alert is sent")
+		})
+	}
+}
+
+// TestSendClientHello_GOSTClientCertificateKeepsSignatureAlgorithms pins the
+// ClientHello offer: a GOST client key must not add GOST codes to it, since the
+// same list also bounds the server's own signature.
+func TestSendClientHello_GOSTClientCertificateKeepsSignatureAlgorithms(t *testing.T) {
+	t.Parallel()
+
+	want := []SigAndHash{
+		{Hash: 0x04, Sig: 0x01}, {Hash: 0x05, Sig: 0x01},
+		{Hash: 0x04, Sig: 0x03}, {Hash: 0x05, Sig: 0x03},
+	}
+	testutil.Equal(t, fmt.Sprint(clientSigAlgsAdvertised), fmt.Sprint(want), "clientSigAlgsAdvertised")
+
+	layer, w := makeRecordLayerWithCapture()
+	c := NewClientState(layer, ClientParams{
+		Rand:          rand.Reader,
+		OfferedSuites: []uint16{0xC100},
+		Certificates:  []ClientCertificate{{RawChain: [][]byte{{0x30}}, PrivateKey: stubSigner{}, GOST256: true}},
+	})
+
+	testutil.NoErr(t, c.sendClientHello(), "sendClientHello")
+
+	msg, _, err := ParseMessage(w.Bytes()[5:])
+	testutil.NoErr(t, err, "parse ClientHello")
+
+	hello, ok := msg.(*ClientHello)
+	testutil.Ok(t, ok, fmt.Sprintf("ParseMessage: got %T, want *ClientHello", msg))
+	testutil.Equal(t, fmt.Sprint(hello.SignatureAlgorithms), fmt.Sprint(want), "ClientHello signature_algorithms")
 }

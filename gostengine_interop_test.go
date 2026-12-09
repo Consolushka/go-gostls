@@ -23,8 +23,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -35,6 +40,7 @@ import (
 	"testing"
 	"time"
 
+	gost "github.com/tarantool/go-gostcrypto"
 	"github.com/tarantool/go-gostcrypto/x509gost"
 
 	"github.com/tarantool/go-gostls"
@@ -50,6 +56,7 @@ var gostEngineSuites = []struct {
 	{"GOST2012-MAGMA-MAGMAOMAC", 0xC101},
 	{"GOST2012-KUZNYECHIK-KUZNYECHIKOMAC", 0xC100},
 	{"GOST2012-GOST8912-GOST8912", 0xC102},
+	{"LEGACY-GOST2012-GOST8912-GOST8912", 0xFF85},
 }
 
 // engineCandidates are searched when GOST_ENGINE_LIB is unset.
@@ -243,6 +250,148 @@ func TestGOSTEngineInterop(t *testing.T) {
 	}
 }
 
+// gostClientKey generates, with OpenSSL, a GOST R 34.10-2012 256-bit client key
+// and a self-signed certificate for it; the server's recipe serves a client as
+// well. It returns the certificate parsed and as a file for s_server -CAfile,
+// and the key as a signer.
+func gostClientKey(
+	ctx context.Context, t *testing.T, openssl, conf string,
+) (cert *x509gost.Certificate, certPath string, signer *testutil.GOSTSigner) {
+	t.Helper()
+
+	certPEM, certPath, keyPath := gostServerCert(ctx, t, openssl, conf, t.TempDir())
+
+	cert = gostRoots(t, certPEM)[0]
+
+	return cert, certPath, readGOSTPrivateKey(t, keyPath, cert)
+}
+
+// readGOSTPrivateKey reads the PKCS#8 key gost-engine wrote and checks it
+// against cert. gost-engine 3.0.3 stores the private key as a bare 32-byte
+// little-endian OCTET STRING. The public key derived from it must match the
+// certificate's, which pins down both the layout and the byte order.
+func readGOSTPrivateKey(t *testing.T, keyPath string, cert *x509gost.Certificate) *testutil.GOSTSigner {
+	t.Helper()
+
+	keyPEM, err := os.ReadFile(keyPath) //nolint:gosec // a file the test's own openssl run just wrote.
+	testutil.NoErr(t, err, "read client key")
+
+	blk, _ := pem.Decode(keyPEM)
+	if blk == nil || blk.Type != "PRIVATE KEY" {
+		t.Fatal("client key is not a PEM PRIVATE KEY")
+	}
+
+	var pkcs8 struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+	}
+
+	_, err = asn1.Unmarshal(blk.Bytes, &pkcs8)
+	testutil.NoErr(t, err, "parse PKCS#8")
+	testutil.Len(t, pkcs8.PrivateKey, 32, "GOST private key")
+
+	curve, err := gost.CurveByOID(cert.CurveOID)
+	testutil.NoErr(t, err, "client key curve")
+
+	signer, err := testutil.NewGOSTSigner(curve, pkcs8.PrivateKey)
+	testutil.NoErr(t, err, "NewGOSTSigner")
+
+	pub, ok := signer.Public().([]byte)
+	testutil.Ok(t, ok, "GOSTSigner.Public returns []byte")
+
+	if !bytes.Equal(pub, cert.PubKeyRaw) {
+		t.Fatalf("public key derived from the private key does not match the certificate:\n got %x\nwant %x",
+			pub, cert.PubKeyRaw)
+	}
+
+	return signer
+}
+
+// TestGOSTEngineInterop_ClientCertificate authenticates the client with a GOST
+// key to an s_server that requires and verifies a client certificate. The
+// second dial signs with a different key: it must fail, or the first one would
+// prove nothing about whether the server checks CertificateVerify at all.
+func TestGOSTEngineInterop_ClientCertificate(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	openssl, conf := gostEngineEnv(ctx, t, dir)
+	certPEM, certPath, keyPath := gostServerCert(ctx, t, openssl, conf, dir)
+	roots := gostRoots(t, certPEM)
+	clientCert, clientCertPath, clientKey := gostClientKey(ctx, t, openssl, conf)
+
+	curve, err := gost.CurveByOID(clientCert.CurveOID)
+	testutil.NoErr(t, err, "client key curve")
+
+	otherPrv, _, err := gost.GenerateEphemeralKey(curve, rand.Reader)
+	testutil.NoErr(t, err, "GenerateEphemeralKey")
+
+	otherKey, err := testutil.NewGOSTSigner(curve, otherPrv)
+	testutil.NoErr(t, err, "NewGOSTSigner")
+
+	for _, sc := range gostEngineSuites {
+		t.Run(sc.opensslCipher, func(t *testing.T) {
+			t.Parallel()
+
+			addr := startGOSTServer(ctx, t, openssl, conf, sc.opensslCipher, certPath, keyPath,
+				"-Verify", "1", "-CAfile", clientCertPath, "-verify_return_error")
+
+			dial := func(key crypto.Signer) (*gostls.Conn, error) {
+				dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+
+				dialer := &gostls.Dialer{Config: &gostls.Config{
+					ServerName:   "localhost",
+					GOSTRoots:    roots,
+					CipherSuites: []uint16{sc.gostlsSuiteID},
+					Certificates: []gostls.Certificate{{Certificate: [][]byte{clientCert.Stdlib.Raw}, PrivateKey: key}},
+				}}
+
+				conn, err := dialer.DialContext(dialCtx, "tcp", addr)
+				if err != nil {
+					return nil, err
+				}
+
+				return conn.(*gostls.Conn), nil //nolint:forcetypeassert // Dialer always returns *Conn.
+			}
+
+			conn, err := dial(clientKey)
+			testutil.NoErr(t, err, "mutual-TLS handshake against "+sc.opensslCipher)
+
+			state := conn.ConnectionState()
+			testutil.Equal(t, state.CipherSuite, sc.gostlsSuiteID, "negotiated suite")
+			testutil.Ok(t, state.ClientCertificateSent, "ClientCertificateSent")
+
+			_, err = conn.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
+			testutil.NoErr(t, err, "write")
+
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+			page, err := io.ReadAll(conn)
+			testutil.NoErr(t, err, "read response")
+
+			// Closed before the next dial: -www serves one connection at a time.
+			_ = conn.Close()
+
+			// s_server -www describes the client certificate it received.
+			if !bytes.Contains(page, []byte("Client certificate")) {
+				t.Fatalf("server page has no client certificate:\n%s", page)
+			}
+
+			_, err = dial(otherKey)
+			testutil.WantErr(t, err, "handshake signed with a key that does not match the certificate")
+
+			if !strings.Contains(err.Error(), "remote error") {
+				t.Fatalf("handshake with the wrong key failed locally, not at the server: %v", err)
+			}
+
+			t.Logf("wrong key rejected by the server: %v", err)
+		})
+	}
+}
+
 const (
 	// acceptLine is what `openssl s_server` prints on stdout once its listening
 	// socket is bound.
@@ -265,18 +414,22 @@ const (
 // freePort holds a port only long enough to read its number, so a sibling
 // parallel subtest can take it before the bind. s_server then exits without
 // printing ACCEPT; retry on a fresh port.
-func startGOSTServer(ctx context.Context, t *testing.T, openssl, conf, cipher, certPath, keyPath string) string {
+func startGOSTServer(
+	ctx context.Context, t *testing.T, openssl, conf, cipher, certPath, keyPath string, extraArgs ...string,
+) string {
 	t.Helper()
 
 	for attempt := 1; ; attempt++ {
 		port := freePort(ctx, t)
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
-		srv := exec.CommandContext(ctx, openssl,
+		args := append([]string{
 			"s_server", "-accept", strconv.Itoa(port),
 			"-cert", certPath, "-key", keyPath,
 			"-tls1_2", "-cipher", cipher, "-www",
-		)
+		}, extraArgs...)
+
+		srv := exec.CommandContext(ctx, openssl, args...)
 
 		srv.Env = append(os.Environ(), "OPENSSL_CONF="+conf)
 

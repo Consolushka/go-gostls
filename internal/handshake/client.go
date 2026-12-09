@@ -12,6 +12,8 @@ import (
 	"net"
 	"slices"
 
+	gost "github.com/tarantool/go-gostcrypto"
+
 	"github.com/tarantool/go-gostls/internal/ke"
 	"github.com/tarantool/go-gostls/internal/record"
 	"github.com/tarantool/go-gostls/internal/suites"
@@ -26,8 +28,16 @@ type ClientCertificate struct {
 	// least one entry and no entry may be empty. The caller validates this.
 	RawChain [][]byte
 	// PrivateKey is the private key corresponding to the leaf certificate's
-	// public key. Must be *rsa.PrivateKey or *ecdsa.PrivateKey.
+	// public key. Must be *rsa.PrivateKey or *ecdsa.PrivateKey, unless GOST256
+	// is set.
 	PrivateKey crypto.PrivateKey
+	// GOST256 marks a leaf whose key is GOST R 34.10-2012 256-bit. PrivateKey is
+	// then a crypto.Signer, and Sign is called with the 32-byte Streebog-256
+	// digest exactly as hash.Hash.Sum returns it and opts == crypto.Hash(0). It
+	// must return the 64-byte signature in the form X.509 certificates use,
+	// s || r, each half big-endian; sendCertificateVerifyGOST256 converts it to
+	// the byte order the TLS message carries.
+	GOST256 bool
 }
 
 // sigHashSHA256RSA is sha256+rsa_pkcs1.
@@ -38,6 +48,10 @@ const (
 	sigHashSHA512  = uint8(0x06) // sha512 hash.
 	sigAlgRSA      = uint8(0x01) // rsa_pkcs1.
 	sigAlgECDSA    = uint8(0x03) // ecdsa.
+	sigHashGOST    = uint8(0x08) // RFC 9189 "intrinsic": the signature algorithm fixes the hash.
+	sigAlgGOST256  = uint8(0x40) // gostr34102012_256, RFC 9189.
+	sigLegacyGOST  = uint8(0xEE) // 0xEEEE, GOST R 34.10-2012 256-bit before RFC 9189.
+	gost256SigLen  = 64          // r and s, 32 bytes each.
 	curveTypeNamed = uint8(0x03) // RFC 4492: named_curve.
 	hostNameType   = uint8(0x00) // RFC 6066: host_name.
 	tlsVersion12   = uint16(0x0303)
@@ -55,6 +69,17 @@ var clientSigAlgsAdvertised = []SigAndHash{
 	// SHA-1 is intentionally not offered: a SHA-1 server-authentication
 	// signature is vulnerable to collision attacks, and verifyServerKeyExchange
 	// rejects any algorithm not in this list (RFC 5246 §7.4.1.4.1).
+}
+
+// clientGOSTSigAlgs lists the codes a 256-bit GOST client key may sign
+// CertificateVerify with, in preference order. They are deliberately kept out
+// of clientSigAlgsAdvertised: that list is also the ClientHello offer and the
+// set a server signature is checked against, and neither changes for client
+// authentication. A server asks for the client signature in its own
+// CertificateRequest, so these codes only need to match that list.
+var clientGOSTSigAlgs = []SigAndHash{
+	{Hash: sigHashGOST, Sig: sigAlgGOST256},   // 0x0840 gostr34102012_256, RFC 9189.
+	{Hash: sigLegacyGOST, Sig: sigLegacyGOST}, // 0xEEEE, the pre-RFC code; some servers request only this one.
 }
 
 // sigAlgAdvertised reports whether the (hash, sig) algorithm pair appears in
@@ -135,8 +160,9 @@ type ClientParams struct {
 
 	// Certificates contains client certificates for mutual TLS authentication.
 	// When the server sends a CertificateRequest, the first entry is offered.
-	// If empty or no supported signature algorithm is found, an empty Certificate
-	// message is sent (which is legal per RFC 5246 §7.4.6).
+	// If empty, or no supported signature algorithm is found for an RSA or
+	// ECDSA key, an empty Certificate message is sent (which is legal per
+	// RFC 5246 §7.4.6). A GOST key with no common algorithm fails the handshake.
 	Certificates []ClientCertificate
 }
 
@@ -1020,10 +1046,22 @@ func hashForSigAlg(hashByte uint8) (crypto.Hash, error) {
 //   - *rsa.PrivateKey → sig 0x01 (rsa_pkcs1)
 //   - *ecdsa.PrivateKey with P-256 → {hash 0x04, sig 0x03} (sha256+ecdsa)
 //   - *ecdsa.PrivateKey with P-384 → {hash 0x05, sig 0x03} (sha384+ecdsa)
+//   - a GOST256 certificate → the first of clientGOSTSigAlgs the server lists;
+//     clientSigAlgsAdvertised is not consulted for it.
 //
 // Returns (alg, true) on match; (zero, false) when no match is possible.
 func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 	if c.certReq == nil || len(c.params.Certificates) == 0 {
+		return SigAndHash{}, false
+	}
+
+	if c.params.Certificates[0].GOST256 {
+		for _, alg := range clientGOSTSigAlgs {
+			if slices.Contains(c.certReq.SupportedSignatureAlgs, alg) {
+				return alg, true
+			}
+		}
+
 		return SigAndHash{}, false
 	}
 
@@ -1073,6 +1111,11 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 //
 //   - If len(c.params.Certificates) == 0 or selectClientSigAlg returned false:
 //     emits an empty Certificate message and returns (false, nil).
+//   - If the key is GOST256 and selectClientSigAlg returned false: fails the
+//     handshake with errNoGOSTSigAlg; no Certificate is sent. Answering anonymously
+//     would let a connection the caller meant to authenticate with GOST go
+//     ahead without it, and the server would only reject it later for a
+//     reason that hides this one.
 //   - Otherwise: emits a Certificate carrying Certificates[0].RawChain in full
 //     (leaf first, then intermediates) and returns (true, nil).
 //
@@ -1081,6 +1124,10 @@ func (c *ClientState) sendClientCertificate() (sent bool, err error) {
 	alg, algOK := c.selectClientSigAlg()
 
 	_ = alg
+
+	if !algOK && len(c.params.Certificates) > 0 && c.params.Certificates[0].GOST256 {
+		return false, c.fatal(record.AlertHandshakeFailure, errNoGOSTSigAlg)
+	}
 
 	var certMsg *Certificate
 
@@ -1115,6 +1162,10 @@ func (c *ClientState) sendClientCertificate() (sent bool, err error) {
 // The digest is computed over the transcript *before* the CertificateVerify
 // itself is appended (invariant per RFC 5246 §7.4.8).
 func (c *ClientState) sendCertificateVerify(alg SigAndHash) error {
+	if c.params.Certificates[0].GOST256 {
+		return c.sendCertificateVerifyGOST256(alg)
+	}
+
 	cryptoHash, err := hashForSigAlg(alg.Hash)
 	if err != nil {
 		return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify: %w", err))
@@ -1145,6 +1196,48 @@ func (c *ClientState) sendCertificateVerify(alg SigAndHash) error {
 			fmt.Errorf("%w %T", errUnsupportedKeyType, key))
 	}
 
+	return c.writeCertificateVerify(alg, sig)
+}
+
+// sendCertificateVerifyGOST256 is sendCertificateVerify for a GOST256
+// certificate. The key is a caller-supplied crypto.Signer that returns the
+// signature in X.509 form (see ClientCertificate.GOST256). The TLS message
+// carries the same 64 bytes reversed as a whole — r then s, each half
+// little-endian — which is what OpenSSL with gost-engine sends and accepts and
+// what RFC 9189 §4.2.5 specifies.
+func (c *ClientState) sendCertificateVerifyGOST256(alg SigAndHash) error {
+	key := c.params.Certificates[0].PrivateKey
+
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return c.fatal(record.AlertInternalError, fmt.Errorf("%w %T", errUnsupportedKeyType, key))
+	}
+
+	digest, err := c.transcript.Sum(gost.NewStreebog256Hash)
+	if err != nil {
+		return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify transcript sum: %w", err))
+	}
+
+	sig, err := signer.Sign(c.params.Rand, digest, crypto.Hash(0))
+	if err != nil {
+		return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify GOST sign: %w", err))
+	}
+
+	if len(sig) != gost256SigLen {
+		return c.fatal(record.AlertInternalError,
+			fmt.Errorf("%w: got %d bytes, want %d", errGOSTSignatureLen, len(sig), gost256SigLen))
+	}
+
+	// A copy, so the signer's buffer is never modified behind its back.
+	wire := slices.Clone(sig)
+	slices.Reverse(wire)
+
+	return c.writeCertificateVerify(alg, wire)
+}
+
+// writeCertificateVerify sends a CertificateVerify carrying sig and appends it
+// to the transcript.
+func (c *ClientState) writeCertificateVerify(alg SigAndHash, sig []byte) error {
 	cv := &CertificateVerify{Algorithm: alg, Signature: sig}
 
 	env, err := MarshalMessage(cv)
