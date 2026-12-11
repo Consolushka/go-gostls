@@ -102,6 +102,32 @@ func ExampleLookupSuiteByName() {
 	// false
 }
 
+// ExampleCipherSuitesFromOpenSSL turns the cipher string of an OpenSSL-based
+// client into Config.CipherSuites and reports the suites the move loses.
+func ExampleCipherSuitesFromOpenSSL() {
+	ids, unsupported, err := gostls.CipherSuitesFromOpenSSL(
+		"ECDHE+aECDSA+AESGCM:ECDHE-ECDSA-AES256-CCM:GOST2012-KUZNYECHIK-KUZNYECHIKOMAC")
+	if err != nil {
+		fmt.Println(err)
+
+		return
+	}
+
+	cfg := &gostls.Config{ServerName: "example.com", CipherSuites: ids}
+
+	for _, id := range cfg.CipherSuites {
+		fmt.Printf("0x%04X\n", id)
+	}
+
+	fmt.Println("not implemented:", unsupported)
+
+	// Output:
+	// 0xC02C
+	// 0xC02B
+	// 0xC100
+	// not implemented: [ECDHE-ECDSA-AES256-CCM]
+}
+
 // ExampleAllSuites iterates the registered cipher suites. The order is stable
 // but unspecified, so this example reports whether a known suite is present
 // rather than printing the whole list.

@@ -98,6 +98,12 @@ linters:
         linters:
           - gochecknoglobals
 
+      # The OpenSSL cipher and alias tables, transcribed from OpenSSL's
+      # source: arrays of structs, which const cannot hold, and never written.
+      - path: internal/cipherstring/table\.go
+        linters:
+          - gochecknoglobals
+
       # The wire-debug log is deliberately one per process: a mutex, the file
       # handle it guards, and a once-only open-failure flag.
       - path: internal/record/wire_debug\.go

@@ -103,7 +103,8 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
 
 Robustness fuzzers guard the attacker-facing wire parsers
 (`internal/handshake.FuzzParseMessage`, `FuzzParseExtensions`, and the record
-layer). The committed seed corpus is replayed by `go test`. To run mutation
+layer) and the OpenSSL cipher-string parser
+(`internal/cipherstring.FuzzEvaluate`). The committed seed corpus is replayed by `go test`. To run mutation
 passes over every target:
 
 ```sh

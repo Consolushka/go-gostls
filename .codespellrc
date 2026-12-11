@@ -6,6 +6,7 @@ skip = ./.git,./CLAUDE.md,./TODO.md,./internal/handshake/testdata,./coverage.out
 
 # gost: the name of the Russian national standard, not a misspelling of "ghost".
 # nd:   the conventional variable name for a net.Dialer, not "and"/"2nd".
-ignore-words-list = gost,gosts,nd
+# aNULL: OpenSSL cipher string alias for unauthenticated suites.
+ignore-words-list = gost,gosts,nd,anull
 
 check-filenames = true

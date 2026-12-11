@@ -20,7 +20,9 @@
 // (RFC 7905) suites are included in the default negotiation set. GOST suites
 // are registered in every build but are not offered by default; request them
 // explicitly via [Config.CipherSuites], resolving the ID with
-// [LookupSuiteByName].
+// [LookupSuiteByName]. [CipherSuitesFromOpenSSL] builds that list from an
+// OpenSSL cipher string, such as "HIGH:!aNULL" or
+// "GOST2012-KUZNYECHIK-KUZNYECHIKOMAC:ECDHE+AESGCM".
 //
 // # Usage
 //

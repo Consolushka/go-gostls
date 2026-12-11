@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `CipherSuitesFromOpenSSL` turns an OpenSSL cipher string, such as
+  Tarantool's `ssl_ciphers` or go-tlsdialer's `Ciphers`, into
+  `Config.CipherSuites`: `HIGH:!aNULL:!MD5`, `ECDHE+AESGCM`, `DEFAULT`,
+  `@STRENGTH`, `@SECLEVEL=n` and the GOST suite names are evaluated as
+  OpenSSL 3.0 with gost-engine evaluates them, and the suites OpenSSL would
+  offer that this package does not implement are reported (#35).
+
 ### Changed
 
 ### Fixed

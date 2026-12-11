@@ -53,6 +53,22 @@ if !ok {
 cfg.CipherSuites = []uint16{id}
 ```
 
+A configuration written for OpenSSL can keep its cipher string:
+`CipherSuitesFromOpenSSL` evaluates it as OpenSSL 3.0 does and reports the
+suites OpenSSL would offer that go-gostls does not implement.
+
+```go
+ids, unsupported, err := gostls.CipherSuitesFromOpenSSL("HIGH:!aNULL:!MD5")
+if err != nil {
+	return err
+}
+if len(unsupported) > 0 {
+	log.Printf("not offered any more: %v", unsupported)
+}
+
+cfg.CipherSuites = ids
+```
+
 ## Documentation
 
 Full API reference:
