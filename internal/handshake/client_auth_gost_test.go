@@ -28,7 +28,6 @@ import (
 	gost "github.com/tarantool/go-gostcrypto"
 	"github.com/tarantool/go-gostcrypto/x509gost"
 
-	"github.com/tarantool/go-gostls/internal/record"
 	"github.com/tarantool/go-gostls/internal/testutil"
 )
 
@@ -310,36 +309,6 @@ func TestClientHello_OmitsGOSTSigAlgs(t *testing.T) {
 		testutil.Ok(t, slices.Contains(clientAuthSigAlgs, alg),
 			fmt.Sprintf("0x%02x%02x in clientAuthSigAlgs", alg.Hash, alg.Sig))
 	}
-}
-
-// TestSendClientCertificate_GOSTKeyNoGOSTAlg checks that a GOST key the
-// server offers no algorithm for fails the handshake with a handshake_failure
-// alert instead of falling back to an anonymous empty Certificate.
-func TestSendClientCertificate_GOSTKeyNoGOSTAlg(t *testing.T) {
-	t.Parallel()
-
-	// Arrange.
-	layer, w := makeRecordLayerWithCapture()
-	c := newMinimalClientState(
-		[]ClientCertificate{{RawChain: [][]byte{{0x30}}, PrivateKey: loadGOSTClientKey(t, "client256a")}},
-		[]SigAndHash{{Hash: sigHashByte, Sig: sigAlgRSA}, sigAlgGOST512},
-	)
-
-	c.layer = layer
-	c.transcript = NewTranscript()
-
-	// Act.
-	sent, err := c.sendClientCertificate()
-
-	// Assert.
-	testutil.ErrIs(t, err, errNoGOSTClientSigAlg, "sendClientCertificate")
-	testutil.ErrContains(t, err, "server offers 0x0401, 0x0841", "sendClientCertificate")
-	testutil.NotOk(t, sent, "sendClientCertificate sent")
-
-	written := w.Bytes()
-	testutil.Len(t, written, 7, "alert record")
-	testutil.Equal(t, written[0], record.ContentTypeAlert, "record type")
-	testutil.Equal(t, written[6], record.AlertHandshakeFailure, "alert description")
 }
 
 // TestSendCertificateVerify_GOSTKeySizeMismatch checks that a GOST key is

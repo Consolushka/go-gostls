@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -32,6 +33,12 @@ var (
 	errCertUnsupportedKeyType = errors.New(
 		"tls: Certificates: PrivateKey has unsupported type; " +
 			"want *rsa.PrivateKey, *ecdsa.PrivateKey or *x509gost.PrivateKey",
+	)
+	// errCertUnsupportedCurve is wrapped with the cert index and the curve: no
+	// TLS 1.2 signature algorithm here signs with an ECDSA key on any other
+	// curve.
+	errCertUnsupportedCurve = errors.New(
+		"tls: Certificates: ECDSA PrivateKey has unsupported curve; want P-256, P-384 or P-521",
 	)
 	// errCertGOST2001Key is wrapped with the cert index: TLS 1.2 client
 	// authentication here signs with GOST R 34.10-2012 keys only.
@@ -83,10 +90,10 @@ type Certificate struct {
 	// PrivateKey is the private key corresponding to the leaf certificate's
 	// public key. Required when using mutual TLS (client authentication).
 	//
-	// It must be a *rsa.PrivateKey, a *ecdsa.PrivateKey (P-256 or P-384), or
-	// a GOST R 34.10-2012 *x509gost.PrivateKey with a 256-bit or 512-bit key,
-	// such as x509gost.ParsePKCS8PrivateKey returns for a key written by
-	// OpenSSL with the GOST engine. A GOST key must match the leaf
+	// It must be a *rsa.PrivateKey, a *ecdsa.PrivateKey on P-256, P-384 or
+	// P-521, or a GOST R 34.10-2012 *x509gost.PrivateKey with a 256-bit or
+	// 512-bit key, such as x509gost.ParsePKCS8PrivateKey returns for a key
+	// written by OpenSSL with the GOST engine. A GOST key must match the leaf
 	// certificate, which is checked at handshake start.
 	PrivateKey crypto.PrivateKey
 
@@ -134,23 +141,30 @@ type Config struct {
 
 	// Certificates contains client certificates for mutual TLS (mTLS) client
 	// authentication. When the server sends a CertificateRequest during the
-	// handshake, the first entry in this slice is offered, chain included. If
-	// the server's requested signature algorithms do not include any algorithm
-	// supported by an RSA or ECDSA key, an empty Certificate message is sent
-	// (which is valid per RFC 5246); for a GOST key the handshake fails
-	// instead, see below.
+	// handshake, the first entry in this slice is offered, chain included.
 	//
 	// Each Certificate.PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey
-	// or a GOST R 34.10-2012 *x509gost.PrivateKey; any other type, and a GOST
-	// R 34.10-2001 key, causes Handshake() to return a hard error. So does an
-	// empty Certificate chain or an empty entry within it, and a GOST key that
-	// does not match its leaf certificate.
+	// on P-256, P-384 or P-521, or a GOST R 34.10-2012 *x509gost.PrivateKey;
+	// any other type or curve, and a GOST R 34.10-2001 key, causes Handshake()
+	// to return a hard error. So does an empty Certificate chain or an empty
+	// entry within it, and a GOST key that does not match its leaf
+	// certificate.
 	//
-	// A GOST key signs the CertificateVerify with gostr34102012_256 or
-	// gostr34102012_512 (RFC 9189), or with OpenSSL's older code points for
-	// them when the server offers only those. If the server offers none of
-	// the algorithms for the key's size, the handshake fails rather than
-	// continuing without a client certificate.
+	// The CertificateVerify is signed with the first algorithm the server's
+	// CertificateRequest offers for the key:
+	//   - RSA: rsa_pkcs1_sha256 or rsa_pkcs1_sha384;
+	//   - ECDSA: ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 or
+	//     ecdsa_secp521r1_sha512, the one that matches the key's curve;
+	//   - GOST: gostr34102012_256 or gostr34102012_512 (RFC 9189), whichever
+	//     matches the key's size, or OpenSSL's older code point for it when
+	//     the server offers only that.
+	//
+	// If the server offers none of them, the handshake fails with an error
+	// that names the key type and the algorithms the server offered. Unlike
+	// crypto/tls, which then sends an empty Certificate message and continues
+	// without client authentication, a configured client certificate is
+	// never silently dropped: against a server that only requests a
+	// certificate, that would complete an anonymous handshake.
 	Certificates []Certificate
 
 	// ServerName is the server name sent in the SNI extension and used for
@@ -399,6 +413,9 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 // Validation rules (hard errors — fail loud at handshake start):
 //   - PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST
 //     R 34.10-2012 *x509gost.PrivateKey.
+//   - An ECDSA key must be on P-256, P-384 or P-521, the curves a TLS 1.2
+//     signature algorithm here exists for: a key on any other curve could
+//     never sign a CertificateVerify.
 //   - A GOST key must match the public key of the leaf, Certificate[0]: a
 //     mismatch would otherwise surface only as the server's decrypt_error.
 //   - Certificate must hold at least one entry, and every entry must be
@@ -418,9 +435,15 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 	result := make([]handshake.ClientCertificate, 0, len(c.Certificates))
 	for i, cert := range c.Certificates {
 		// Validate key type.
-		switch cert.PrivateKey.(type) {
-		case *rsa.PrivateKey, *ecdsa.PrivateKey:
+		switch key := cert.PrivateKey.(type) {
+		case *rsa.PrivateKey:
 			// OK.
+		case *ecdsa.PrivateKey:
+			if !supportedClientCurve(key.Curve) {
+				return nil, fmt.Errorf(
+					"tls: Certificates[%d].PrivateKey curve %s: %w", i, curveName(key.Curve), errCertUnsupportedCurve,
+				)
+			}
 		case *x509gost.PrivateKey:
 			// Checked against the leaf below, once the chain is known to be
 			// non-empty.
@@ -469,6 +492,27 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 	}
 
 	return result, nil
+}
+
+// supportedClientCurve reports whether an ECDSA client key on curve can sign a
+// CertificateVerify: ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 and
+// ecdsa_secp521r1_sha512 cover P-256, P-384 and P-521.
+func supportedClientCurve(curve elliptic.Curve) bool {
+	switch curve {
+	case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		return true
+	default:
+		return false
+	}
+}
+
+// curveName returns the name of curve for error messages.
+func curveName(curve elliptic.Curve) string {
+	if curve == nil || curve.Params() == nil {
+		return "<nil>"
+	}
+
+	return curve.Params().Name
 }
 
 // checkGOSTClientKey checks that key is a GOST R 34.10-2012 key and belongs to

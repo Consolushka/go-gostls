@@ -367,7 +367,8 @@ func TestGOSTEngineInterop_ClientAuth(t *testing.T) {
 			_, err := gostEngineGet(ctx, t, addr, cfg)
 
 			// Assert.
-			testutil.ErrContains(t, err, "offers no signature algorithm for the GOST client key", "handshake")
+			testutil.ErrContains(t, err, "offers no signature algorithm for the client key", "handshake")
+			testutil.ErrContains(t, err, "(GOST R 34.10-2012 512-bit key; server offers 0x0403, 0x0401)", "handshake")
 		})
 	}
 }

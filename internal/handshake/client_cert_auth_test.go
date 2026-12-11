@@ -13,12 +13,12 @@ package handshake
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
@@ -88,7 +88,14 @@ func mustLookupSuite(t *testing.T, name string) *suites.Suite {
 func newTestECDSACert(t *testing.T) (*ecdsa.PrivateKey, *x509.Certificate) {
 	t.Helper()
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return newTestECDSACertOnCurve(t, elliptic.P256())
+}
+
+// newTestECDSACertOnCurve creates a minimal self-signed ECDSA cert on curve.
+func newTestECDSACertOnCurve(t *testing.T, curve elliptic.Curve) (*ecdsa.PrivateKey, *x509.Certificate) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
 	testutil.NoErr(t, err, "generate ECDSA key")
 
 	tmpl := &x509.Certificate{
@@ -158,8 +165,19 @@ func newTestECDSACertWithDER(t *testing.T) (*ecdsa.PrivateKey, *x509.Certificate
 	return priv, cert, der
 }
 
-// buildECDHESKEBody builds a valid ECDHE ServerKeyExchange body signed with priv.
+// buildECDHESKEBody builds a valid ECDHE ServerKeyExchange body signed with priv
+// under ecdsa_secp256r1_sha256.
 func buildECDHESKEBody(t *testing.T, priv *ecdsa.PrivateKey, clientRandom, serverRandom [32]byte) []byte {
+	t.Helper()
+
+	return buildECDHESKEBodyWithHash(t, priv, sigHashByte, crypto.SHA256, clientRandom, serverRandom)
+}
+
+// buildECDHESKEBodyWithHash builds a valid ECDHE ServerKeyExchange body signed
+// with priv under the ECDSA algorithm whose hash is hashAlg, computed with h.
+func buildECDHESKEBodyWithHash(
+	t *testing.T, priv *ecdsa.PrivateKey, hashAlg uint8, h crypto.Hash, clientRandom, serverRandom [32]byte,
+) []byte {
 	t.Helper()
 
 	// Generate an ephemeral key using crypto/ecdh (avoids deprecated elliptic.Marshal).
@@ -183,16 +201,17 @@ func buildECDHESKEBody(t *testing.T, priv *ecdsa.PrivateKey, clientRandom, serve
 	copy(signed[32:64], serverRandom[:])
 	copy(signed[64:], params)
 
-	digest := sha256.Sum256(signed)
+	hasher := h.New()
+	hasher.Write(signed)
 
-	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, hasher.Sum(nil))
 	testutil.NoErr(t, err, "sign SKE")
 
-	// body: params || hashAlg(sha256=0x04) || sigAlg(ecdsa=0x03) || uint16(sigLen) || sig
+	// body: params || hashAlg || sigAlg(ecdsa=0x03) || uint16(sigLen) || sig
 	body := make([]byte, 0, len(params)+2+2+len(sig))
 
 	body = append(body, params...)
-	body = append(body, 0x04, 0x03)
+	body = append(body, hashAlg, sigAlgECDSA)
 	body = append(body, byte(len(sig)>>8), byte(len(sig)))
 	body = append(body, sig...)
 
@@ -446,7 +465,7 @@ func TestSelectClientSigAlg_RSA_Server_SHA256_SHA384(t *testing.T) {
 	testutil.Ok(t, ok, "selectClientSigAlg: RSA key vs server [sha256+rsa, sha384+rsa]")
 
 	// Must be the first entry in clientSigAlgsAdvertised that the server also supports.
-	// Our ClientHello advertise list: {sha256+rsa, sha384+rsa, sha256+ecdsa, sha384+ecdsa}
+	// Our ClientHello advertise list: {sha256+rsa, sha384+rsa, sha256+ecdsa, sha384+ecdsa, sha512+ecdsa}
 	// Server has sha256+rsa and sha384+rsa; RSA key compatible with both.
 	// First advertised that server also has: sha256+rsa.
 	if alg.Hash != 0x04 || alg.Sig != 0x01 {
@@ -518,6 +537,75 @@ func TestSelectClientSigAlg_EmptyCertificates(t *testing.T) {
 
 	_, ok := c.selectClientSigAlg()
 	testutil.NotOk(t, ok, "selectClientSigAlg: empty certificate list")
+}
+
+// TestSelectClientSigAlg_ECDSACurves checks that an ECDSA key picks the
+// algorithm of its own curve from a server that offers all of them, P-521
+// included (#26).
+func TestSelectClientSigAlg_ECDSACurves(t *testing.T) {
+	t.Parallel()
+
+	serverAlgs := []SigAndHash{
+		{Hash: sigHashByte, Sig: sigAlgRSA},
+		{Hash: sigHashByte, Sig: sigAlgECDSA},
+		{Hash: sigHashSHA384, Sig: sigAlgECDSA},
+		{Hash: sigHashSHA512, Sig: sigAlgECDSA},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		curve elliptic.Curve
+		want  SigAndHash
+	}{
+		{"P256", elliptic.P256(), SigAndHash{Hash: sigHashByte, Sig: sigAlgECDSA}},
+		{"P384", elliptic.P384(), SigAndHash{Hash: sigHashSHA384, Sig: sigAlgECDSA}},
+		{"P521", elliptic.P521(), SigAndHash{Hash: sigHashSHA512, Sig: sigAlgECDSA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			key, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+			testutil.NoErr(t, err, "generate ECDSA key")
+
+			c := newMinimalClientState([]ClientCertificate{{PrivateKey: key}}, serverAlgs)
+
+			// Act.
+			alg, ok := c.selectClientSigAlg()
+
+			// Assert.
+			testutil.Ok(t, ok, "selectClientSigAlg")
+			testutil.Equal(t, alg, tc.want, "selected algorithm")
+		})
+	}
+}
+
+// TestVerifyECDHESKE_P521SHA512 checks that a ServerKeyExchange signed with
+// ecdsa_secp521r1_sha512 by a P-521 server key verifies: the ClientHello
+// offers that algorithm, so the server may use it (#26).
+func TestVerifyECDHESKE_P521SHA512(t *testing.T) {
+	t.Parallel()
+
+	// Arrange.
+	priv, cert := newTestECDSACertOnCurve(t, elliptic.P521())
+
+	var clientRandom, serverRandom [32]byte
+
+	clientRandom[0], serverRandom[0] = 0x52, 0x21
+
+	body := buildECDHESKEBodyWithHash(t, priv, sigHashSHA512, crypto.SHA512, clientRandom, serverRandom)
+
+	c := makeMinimalClientState(t, mustLookupSuite(t, "ECDHE-ECDSA-AES128-SHA256"))
+
+	c.clientRandom = clientRandom
+	c.serverRandom = serverRandom
+
+	// Act.
+	params, err := c.verifyServerKeyExchange(body, cert)
+
+	// Assert.
+	testutil.NoErr(t, err, "verifyServerKeyExchange with ecdsa_secp521r1_sha512")
+	testutil.MinLen(t, params, 1, "ServerECDHParams")
 }
 
 // -----------------------------------------------------------------------
@@ -616,6 +704,73 @@ func TestSendClientCertificate_OneRSACert(t *testing.T) {
 	// The DER cert bytes must appear in the payload.
 	if !bytes.Contains(payload, der) {
 		t.Errorf("payload does not contain the DER cert bytes\npayload=%x\nder=%x", payload, der)
+	}
+}
+
+// TestSendClientCertificate_NoUsableSigAlg checks that a configured client key
+// the server offers no algorithm for fails the handshake with a
+// handshake_failure alert and an error naming the key and the offered
+// algorithms, instead of an empty Certificate that would continue the
+// handshake without client authentication (#26).
+func TestSendClientCertificate_NoUsableSigAlg(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, _, _ := newTestRSACert(t)
+	p256Key, _ := newTestECDSACertOnCurve(t, elliptic.P256())
+	p521Key, _ := newTestECDSACertOnCurve(t, elliptic.P521())
+
+	for _, tc := range []struct {
+		name       string
+		key        crypto.PrivateKey
+		serverAlgs []SigAndHash
+		want       string
+	}{
+		{
+			"RSAKeyServerOffersECDSA", rsaKey,
+			[]SigAndHash{{Hash: sigHashByte, Sig: sigAlgECDSA}},
+			"(RSA key; server offers 0x0403)",
+		},
+		{
+			"ECDSAKeyServerOffersRSA", p256Key,
+			[]SigAndHash{{Hash: sigHashByte, Sig: sigAlgRSA}, {Hash: sigHashSHA384, Sig: sigAlgRSA}},
+			"(ECDSA P-256 key; server offers 0x0401, 0x0501)",
+		},
+		{
+			"P521KeyServerOffersOtherCurves", p521Key,
+			[]SigAndHash{{Hash: sigHashByte, Sig: sigAlgECDSA}, {Hash: sigHashSHA384, Sig: sigAlgECDSA}},
+			"(ECDSA P-521 key; server offers 0x0403, 0x0503)",
+		},
+		{
+			"GOSTKeyServerOffersOtherSize", loadGOSTClientKey(t, "client256a"),
+			[]SigAndHash{{Hash: sigHashByte, Sig: sigAlgRSA}, sigAlgGOST512},
+			"(GOST R 34.10-2012 256-bit key; server offers 0x0401, 0x0841)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			layer, w := makeRecordLayerWithCapture()
+			c := newMinimalClientState(
+				[]ClientCertificate{{RawChain: [][]byte{{0x30}}, PrivateKey: tc.key}}, tc.serverAlgs,
+			)
+
+			c.layer = layer
+			c.transcript = NewTranscript()
+
+			// Act.
+			sent, err := c.sendClientCertificate()
+
+			// Assert.
+			testutil.ErrIs(t, err, errNoClientSigAlg, "sendClientCertificate")
+			testutil.ErrContains(t, err, tc.want, "sendClientCertificate")
+			testutil.NotOk(t, sent, "sendClientCertificate sent")
+
+			written := w.Bytes()
+			testutil.Len(t, written, 7, "alert record")
+			testutil.Equal(t, written[0], record.ContentTypeAlert, "record type")
+			testutil.Equal(t, written[6], record.AlertHandshakeFailure, "alert description")
+		})
 	}
 }
 

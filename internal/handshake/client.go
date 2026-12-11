@@ -54,6 +54,7 @@ var clientSigAlgsAdvertised = []SigAndHash{
 	{Hash: sigHashSHA384, Sig: sigAlgRSA},   // rsa_pkcs1_sha384.
 	{Hash: sigHashByte, Sig: sigAlgECDSA},   // ecdsa_secp256r1_sha256.
 	{Hash: sigHashSHA384, Sig: sigAlgECDSA}, // ecdsa_secp384r1_sha384.
+	{Hash: sigHashSHA512, Sig: sigAlgECDSA}, // ecdsa_secp521r1_sha512.
 	// SHA-1 is intentionally not offered: a SHA-1 server-authentication
 	// signature is vulnerable to collision attacks, and verifyServerKeyExchange
 	// rejects any algorithm not in this list (RFC 5246 §7.4.1.4.1).
@@ -149,8 +150,9 @@ type ClientParams struct {
 
 	// Certificates contains client certificates for mutual TLS authentication.
 	// When the server sends a CertificateRequest, the first entry is offered.
-	// If empty or no supported signature algorithm is found, an empty Certificate
-	// message is sent (which is legal per RFC 5246 §7.4.6).
+	// If empty, an empty Certificate message is sent (which is legal per
+	// RFC 5246 §7.4.6). If the server offers no signature algorithm the first
+	// entry's key can sign with, the handshake fails.
 	Certificates []ClientCertificate
 }
 
@@ -1034,6 +1036,7 @@ func hashForSigAlg(hashByte uint8) (crypto.Hash, error) {
 //   - *rsa.PrivateKey → sig 0x01 (rsa_pkcs1)
 //   - *ecdsa.PrivateKey with P-256 → {hash 0x04, sig 0x03} (sha256+ecdsa)
 //   - *ecdsa.PrivateKey with P-384 → {hash 0x05, sig 0x03} (sha384+ecdsa)
+//   - *ecdsa.PrivateKey with P-521 → {hash 0x06, sig 0x03} (sha512+ecdsa)
 //   - *x509gost.PrivateKey, GOST R 34.10-2012: 256-bit → 0x0840 or 0xeeee;
 //     512-bit → 0x0841 or 0xefef
 //
@@ -1061,6 +1064,8 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 				return alg.Hash == sigHashByte // sha256.
 			case elliptic.P384():
 				return alg.Hash == sigHashSHA384 // sha384.
+			case elliptic.P521():
+				return alg.Hash == sigHashSHA512 // sha512.
 			}
 
 			return false
@@ -1089,37 +1094,45 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 
 // sendClientCertificate emits the client Certificate handshake message.
 //
-//   - If len(c.params.Certificates) == 0 or selectClientSigAlg returned false:
-//     emits an empty Certificate message and returns (false, nil).
+//   - If len(c.params.Certificates) == 0: emits an empty Certificate message
+//     and returns (false, nil).
+//   - If selectClientSigAlg finds no algorithm for Certificates[0].PrivateKey:
+//     sends a handshake_failure alert and returns errNoClientSigAlg.
 //   - Otherwise: emits a Certificate carrying Certificates[0].RawChain in full
 //     (leaf first, then intermediates) and returns (true, nil).
 //
-// The exception is a GOST key that fits none of the server's algorithms: the
-// handshake fails with a handshake_failure alert instead of going on without
-// client authentication. A GOST key is configured for a GOST server, so a
-// request that cannot be met with it is a misconfiguration to report, not a
-// reason to authenticate anonymously.
+// The second case diverges from crypto/tls, which sends an empty Certificate
+// there and goes on without client authentication. A configured client
+// certificate that the server's request cannot be met with is a
+// misconfiguration to report: a server that only requests a certificate would
+// otherwise accept the connection as anonymous without either side noticing,
+// and one that requires it would fail with an alert that names neither the
+// key nor the algorithms.
 //
-// The message is appended to the transcript in either case.
+// The message is appended to the transcript when it is sent.
 func (c *ClientState) sendClientCertificate() (sent bool, err error) {
-	_, algOK := c.selectClientSigAlg()
-
-	if !algOK && len(c.params.Certificates) > 0 {
-		if _, isGOST := c.params.Certificates[0].PrivateKey.(*x509gost.PrivateKey); isGOST {
-			return false, c.fatal(record.AlertHandshakeFailure, fmt.Errorf("%w (server offers %s)",
-				errNoGOSTClientSigAlg, formatSigAlgs(c.certReq.SupportedSignatureAlgs)))
-		}
-	}
-
 	var certMsg *Certificate
 
-	if !algOK || len(c.params.Certificates) == 0 {
+	if len(c.params.Certificates) == 0 {
 		// Empty Certificate — legal per RFC 5246 §7.4.6.
 		certMsg = &Certificate{}
 	} else {
+		_, algOK := c.selectClientSigAlg()
+		if !algOK {
+			var offered []SigAndHash
+			if c.certReq != nil {
+				offered = c.certReq.SupportedSignatureAlgs
+			}
+
+			return false, c.fatal(record.AlertHandshakeFailure, fmt.Errorf("%w (%s key; server offers %s)",
+				errNoClientSigAlg, describeClientKey(c.params.Certificates[0].PrivateKey), formatSigAlgs(offered)))
+		}
+
 		certMsg = &Certificate{
 			RawCerts: c.params.Certificates[0].RawChain,
 		}
+
+		sent = true
 	}
 
 	env, marshalErr := MarshalMessage(certMsg)
@@ -1134,7 +1147,31 @@ func (c *ClientState) sendClientCertificate() (sent bool, err error) {
 
 	c.transcript.Write(env)
 
-	return algOK && len(c.params.Certificates) > 0, nil
+	return sent, nil
+}
+
+// describeClientKey names the type of a client private key for error
+// messages: "RSA", "ECDSA P-256", "GOST R 34.10-2012 256-bit" and so on.
+func describeClientKey(key crypto.PrivateKey) string {
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		return "RSA"
+	case *ecdsa.PrivateKey:
+		if k.Curve == nil || k.Params() == nil {
+			return "ECDSA"
+		}
+
+		return "ECDSA " + k.Params().Name
+	case *x509gost.PrivateKey:
+		bits := gostKeyBits(k)
+		if bits == 0 {
+			return "GOST R 34.10-2001"
+		}
+
+		return fmt.Sprintf("GOST R 34.10-2012 %d-bit", bits)
+	default:
+		return fmt.Sprintf("%T", key)
+	}
 }
 
 // sendCertificateVerify signs the current transcript with the client's private

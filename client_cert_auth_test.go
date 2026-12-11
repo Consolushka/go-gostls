@@ -7,9 +7,13 @@ package gostls_test
 
 import (
 	"bytes"
+	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -76,6 +80,28 @@ func newTestClientRSACert(t *testing.T) (*rsa.PrivateKey, []byte, *x509.Certific
 	return key, der, cert
 }
 
+// newTestClientECDSACert generates a self-signed ECDSA client certificate on
+// curve, returning the private key and DER bytes.
+func newTestClientECDSACert(t *testing.T, curve elliptic.Curve) (*ecdsa.PrivateKey, []byte) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	testutil.NoErr(t, err, "generate client ECDSA key")
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(101),
+		Subject:      pkix.Name{CommonName: "client-auth-ecdsa"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	testutil.NoErr(t, err, "create client ECDSA cert")
+
+	return key, der
+}
+
 // loadGOSTClientCertificate loads a client certificate on a GOST key from
 // testdata/gostclient: name.crt and the PKCS#8 key name.key, both written by
 // OpenSSL with gost-engine.
@@ -109,7 +135,10 @@ type clientAuthServerResult struct {
 	// through (and including) ClientKeyExchange. This is what CertificateVerify
 	// must sign over for sha256+rsa.
 	transcriptBeforeCV []byte
-	err                error
+	// transcriptBeforeCVRaw is the same transcript unhashed, for a
+	// CertificateVerify signed with another hash.
+	transcriptBeforeCVRaw []byte
+	err                   error
 }
 
 // runServerWithCertReq drives the server side of an RSA-kx TLS 1.2 handshake
@@ -136,6 +165,8 @@ func runServerWithCertReq(
 
 	tr := newHashAccumulator(suite.PRF.Hash)
 
+	var raw bytes.Buffer
+
 	// Read ClientHello.
 	chCT, chPayload, err := srvLayer.ReadRecord()
 	if err != nil || chCT != record.ContentTypeHandshake {
@@ -143,6 +174,7 @@ func runServerWithCertReq(
 	}
 
 	tr.Write(chPayload)
+	raw.Write(chPayload)
 
 	var clientRandom [32]byte
 
@@ -151,24 +183,28 @@ func runServerWithCertReq(
 	// Send ServerHello.
 	sh := buildServerHello(serverRandom, suite.ID)
 	tr.Write(sh)
+	raw.Write(sh)
 
 	_ = srvLayer.WriteRecord(record.ContentTypeHandshake, sh)
 
 	// Send Certificate.
 	certMsg := buildCertificate([][]byte{testServerCertDER})
 	tr.Write(certMsg)
+	raw.Write(certMsg)
 
 	_ = srvLayer.WriteRecord(record.ContentTypeHandshake, certMsg)
 
 	// Send CertificateRequest.
 	certReq := buildCertificateRequest([]uint8{0x01}, sigAlgs)
 	tr.Write(certReq)
+	raw.Write(certReq)
 
 	_ = srvLayer.WriteRecord(record.ContentTypeHandshake, certReq)
 
 	// Send ServerHelloDone (RSA KX — no SKE).
 	shd := buildServerHelloDone()
 	tr.Write(shd)
+	raw.Write(shd)
 
 	_ = srvLayer.WriteRecord(record.ContentTypeHandshake, shd)
 
@@ -179,6 +215,7 @@ func runServerWithCertReq(
 	}
 
 	tr.Write(clientCertPayload)
+	raw.Write(clientCertPayload)
 
 	// Read client CKE.
 	_, ckePayload, err := srvLayer.ReadRecord()
@@ -187,9 +224,11 @@ func runServerWithCertReq(
 	}
 
 	tr.Write(ckePayload)
+	raw.Write(ckePayload)
 
 	// Snapshot the transcript after CKE (before CertificateVerify).
 	res.transcriptBeforeCV = tr.Sum()
+	res.transcriptBeforeCVRaw = bytes.Clone(raw.Bytes())
 
 	// Read the next record — it will be CertificateVerify or CCS.
 	nextCT, nextPayload, err := srvLayer.ReadRecord()
@@ -578,48 +617,283 @@ func TestClient_Handshake_WithCertAuth_GOSTKey(t *testing.T) {
 	}
 }
 
-// TestClient_Handshake_WithCertAuth_GOSTKeyNoGOSTAlg tests that a GOST client
-// key and a server that offers no GOST algorithm fail the handshake with an
-// error naming the problem, rather than completing it without client
-// authentication.
-func TestClient_Handshake_WithCertAuth_GOSTKeyNoGOSTAlg(t *testing.T) {
+// TestClient_Handshake_WithCertAuth_ECDSAKey tests that an ECDSA client key
+// signs the CertificateVerify with the algorithm of its curve, P-521 included:
+// a P-521 key used to find no algorithm and send an empty Certificate (#26).
+func TestClient_Handshake_WithCertAuth_ECDSAKey(t *testing.T) {
 	t.Parallel()
 	initTestFixtures(t)
 
-	// Arrange.
-	suite, ok := suites.LookupByName("AES128-SHA256")
-	testutil.Ok(t, ok, `LookupByName("AES128-SHA256")`)
+	for _, tc := range []struct {
+		name  string
+		curve elliptic.Curve
+		alg   [2]uint8
+		hash  crypto.Hash
+	}{
+		{"P256", elliptic.P256(), [2]uint8{0x04, 0x03}, crypto.SHA256},
+		{"P384", elliptic.P384(), [2]uint8{0x05, 0x03}, crypto.SHA384},
+		{"P521", elliptic.P521(), [2]uint8{0x06, 0x03}, crypto.SHA512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
+			// Arrange.
+			suite, ok := suites.LookupByName("AES128-SHA256")
+			testutil.Ok(t, ok, `LookupByName("AES128-SHA256")`)
+
+			clientKey, clientDER := newTestClientECDSACert(t, tc.curve)
+			clientConn, serverConn := net.Pipe()
+
+			defer func() { _ = clientConn.Close() }()
+
+			resCh := make(chan clientAuthServerResult, 1)
+
+			go func() {
+				defer func() { _ = serverConn.Close() }()
+
+				resCh <- runServerWithCertReq(t, serverConn, suite, [32]byte{0xA3},
+					[][2]uint8{{0x04, 0x01}, {0x04, 0x03}, {0x05, 0x03}, {0x06, 0x03}})
+			}()
+
+			config := &gostls.Config{
+				ServerName: "test.example.com",
+				RootCAs:    rootCAsForTest(t),
+				Certificates: []gostls.Certificate{
+					{Certificate: [][]byte{clientDER}, PrivateKey: clientKey},
+				},
+			}
+
+			// Act.
+			err := gostls.NewConn(clientConn, config).Handshake()
+
+			// Assert.
+			testutil.NoErr(t, err, "handshake")
+
+			res := <-resCh
+			testutil.NoErr(t, res.err, "server")
+			testutil.Ok(t, res.certVerifySeen, "CertificateVerify sent")
+			testutil.Equal(t, res.cvAlg, tc.alg, "CertificateVerify algorithm")
+
+			h := tc.hash.New()
+			h.Write(res.transcriptBeforeCVRaw)
+			testutil.Ok(t, ecdsa.VerifyASN1(&clientKey.PublicKey, h.Sum(nil), res.cvSig),
+				"CertificateVerify signature verifies")
+		})
+	}
+}
+
+// TestClient_Handshake_WithCertAuth_NoUsableSigAlg tests that a client key the
+// server's CertificateRequest offers no algorithm for fails the handshake with
+// an error that names the key and the offered algorithms, rather than
+// completing it without client authentication (#26). The error has the same
+// shape for every key type.
+func TestClient_Handshake_WithCertAuth_NoUsableSigAlg(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	rsaKey, rsaDER, _ := newTestClientRSACert(t)
+	p256Key, p256DER := newTestClientECDSACert(t, elliptic.P256())
+	p521Key, p521DER := newTestClientECDSACert(t, elliptic.P521())
+
+	for _, tc := range []struct {
+		name    string
+		cert    gostls.Certificate
+		sigAlgs [][2]uint8
+		want    string
+	}{
+		{
+			"RSAKeyServerOffersECDSA",
+			gostls.Certificate{Certificate: [][]byte{rsaDER}, PrivateKey: rsaKey},
+			[][2]uint8{{0x04, 0x03}, {0x05, 0x03}},
+			"(RSA key; server offers 0x0403, 0x0503)",
+		},
+		{
+			"ECDSAKeyServerOffersRSA",
+			gostls.Certificate{Certificate: [][]byte{p256DER}, PrivateKey: p256Key},
+			[][2]uint8{{0x04, 0x01}},
+			"(ECDSA P-256 key; server offers 0x0401)",
+		},
+		{
+			// The reproducer from #26: a P-521 key against a server that
+			// offers only the P-256 and P-384 algorithms.
+			"P521KeyServerOffersOtherCurves",
+			gostls.Certificate{Certificate: [][]byte{p521DER}, PrivateKey: p521Key},
+			[][2]uint8{{0x04, 0x01}, {0x04, 0x03}, {0x05, 0x03}},
+			"(ECDSA P-521 key; server offers 0x0401, 0x0403, 0x0503)",
+		},
+		{
+			"GOSTKeyServerOffersNoGOST",
+			loadGOSTClientCertificate(t, "client256a"),
+			[][2]uint8{{0x04, 0x01}, {0x04, 0x03}},
+			"(GOST R 34.10-2012 256-bit key; server offers 0x0401, 0x0403)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			suite, ok := suites.LookupByName("AES128-SHA256")
+			testutil.Ok(t, ok, `LookupByName("AES128-SHA256")`)
+
+			clientConn, serverConn := net.Pipe()
+
+			defer func() { _ = clientConn.Close() }()
+
+			resCh := make(chan clientAuthServerResult, 1)
+
+			go func() {
+				defer func() { _ = serverConn.Close() }()
+
+				resCh <- runServerWithCertReq(t, serverConn, suite, [32]byte{0xA2}, tc.sigAlgs)
+			}()
+
+			config := &gostls.Config{
+				ServerName:   "test.example.com",
+				RootCAs:      rootCAsForTest(t),
+				Certificates: []gostls.Certificate{tc.cert},
+			}
+
+			// Act.
+			err := gostls.NewConn(clientConn, config).Handshake()
+
+			// Assert.
+			testutil.ErrContains(t, err,
+				"the server's CertificateRequest offers no signature algorithm for the client key", "handshake")
+			testutil.ErrContains(t, err, tc.want, "handshake")
+
+			// The scripted server reads on after the alert; closing ends its
+			// read.
+			_ = clientConn.Close()
+
+			res := <-resCh
+			testutil.WantErr(t, res.err, "server: the client sent an alert instead of its Certificate")
+		})
+	}
+}
+
+// TestDial_RequestClientCert_ECDSAKey dials a crypto/tls server that requests
+// a client certificate but does not require one, the setup in which #26 went
+// unnoticed: a P-521 client certificate used to be dropped, and the handshake
+// completed with the server seeing no certificate at all. The server must see
+// the certificate, and crypto/tls must accept its CertificateVerify, for every
+// curve.
+func TestDial_RequestClientCert_ECDSAKey(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	for _, tc := range []struct {
+		name  string
+		curve elliptic.Curve
+	}{
+		{"P256", elliptic.P256()},
+		{"P384", elliptic.P384()},
+		{"P521", elliptic.P521()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			clientKey, clientDER := newTestClientECDSACert(t, tc.curve)
+
+			// G402 reads MaxVersion as "too low"; the client under test speaks
+			// TLS 1.2 only, so the server has to stay there.
+			cfg := &tls.Config{ //nolint:gosec
+				Certificates: []tls.Certificate{{
+					Certificate: [][]byte{testServerCertDER},
+					PrivateKey:  testServerKey,
+				}},
+				ClientAuth: tls.RequestClientCert,
+				MinVersion: tls.VersionTLS12,
+				MaxVersion: tls.VersionTLS12,
+			}
+
+			lc := &net.ListenConfig{}
+
+			ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+			testutil.NoErr(t, err, "listen")
+
+			defer func() { _ = ln.Close() }()
+
+			type serverResult struct {
+				peerCerts []*x509.Certificate
+				err       error
+			}
+
+			srvCh := make(chan serverResult, 1)
+
+			go func() {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					srvCh <- serverResult{err: acceptErr}
+
+					return
+				}
+
+				tlsConn := tls.Server(conn, cfg)
+
+				defer func() { _ = tlsConn.Close() }()
+
+				hsErr := tlsConn.HandshakeContext(context.Background())
+				srvCh <- serverResult{peerCerts: tlsConn.ConnectionState().PeerCertificates, err: hsErr}
+			}()
+
+			d := &gostls.Dialer{Config: &gostls.Config{
+				ServerName: "test.example.com",
+				RootCAs:    rootCAsForTest(t),
+				Certificates: []gostls.Certificate{
+					{Certificate: [][]byte{clientDER}, PrivateKey: clientKey},
+				},
+			}}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			// Act.
+			conn, err := d.DialContext(ctx, "tcp", ln.Addr().String())
+
+			// Assert.
+			testutil.NoErr(t, err, "DialContext")
+
+			_ = conn.Close()
+
+			res := <-srvCh
+			testutil.NoErr(t, res.err, "server handshake")
+			testutil.Len(t, res.peerCerts, 1, "client certificates the server saw")
+			testutil.EqualBytes(t, res.peerCerts[0].Raw, clientDER, "client certificate the server saw")
+		})
+	}
+}
+
+// TestClient_Config_ClientCerts_UnsupportedECDSACurve tests that an ECDSA key
+// on a curve no signature algorithm exists for is a hard error at handshake
+// start, before anything is sent, like an unsupported key type (#26).
+func TestClient_Config_ClientCerts_UnsupportedECDSACurve(t *testing.T) {
+	t.Parallel()
+
+	// Arrange.
+	key, der := newTestClientECDSACert(t, elliptic.P224())
 	clientConn, serverConn := net.Pipe()
 
 	defer func() { _ = clientConn.Close() }()
 
-	resCh := make(chan clientAuthServerResult, 1)
-
+	// Nothing should reach the server; if a ClientHello does, it is read and
+	// the connection closed, so the test fails instead of blocking.
 	go func() {
-		defer func() { _ = serverConn.Close() }()
-
-		resCh <- runServerWithCertReq(t, serverConn, suite, [32]byte{0xA2}, [][2]uint8{{0x04, 0x01}, {0x04, 0x03}})
+		_, _ = serverConn.Read(make([]byte, 1024))
+		_ = serverConn.Close()
 	}()
 
 	config := &gostls.Config{
-		ServerName:   "test.example.com",
-		RootCAs:      rootCAsForTest(t),
-		Certificates: []gostls.Certificate{loadGOSTClientCertificate(t, "client256a")},
+		Certificates:       []gostls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		InsecureSkipVerify: true,
 	}
 
 	// Act.
 	err := gostls.NewConn(clientConn, config).Handshake()
 
 	// Assert.
-	testutil.ErrContains(t, err, "offers no signature algorithm for the GOST client key", "handshake")
-	testutil.ErrContains(t, err, "server offers 0x0401, 0x0403", "handshake")
-
-	// The scripted server reads on after the alert; closing ends its read.
-	_ = clientConn.Close()
-
-	res := <-resCh
-	testutil.WantErr(t, res.err, "server: the client sent an alert instead of its Certificate")
+	testutil.ErrContains(t, err, "tls: Certificates[0].PrivateKey curve P-224", "handshake")
+	testutil.ErrContains(t, err, "ECDSA PrivateKey has unsupported curve; want P-256, P-384 or P-521", "handshake")
 }
 
 // TestClient_Config_ClientCerts_GOSTKeyRejected tests that a GOST key the

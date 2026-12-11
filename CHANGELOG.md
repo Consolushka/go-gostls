@@ -36,11 +36,27 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   its leaf certificate, fails the handshake at its start. If the server's
   CertificateRequest offers no algorithm for the key, the handshake fails
   instead of continuing without a client certificate (#33).
+- A P-521 ECDSA client key: the CertificateVerify is signed with
+  `ecdsa_secp521r1_sha512` (`0x0603`), as `crypto/tls` does. The ClientHello
+  offers that algorithm too, so a server may sign its ServerKeyExchange with
+  it (#26).
 
 ### Changed
 
 - go-gostcrypto is updated to v0.2.0, which provides `x509gost.PrivateKey`
   (#33).
+- A configured client certificate whose key can sign with none of the
+  algorithms the server's CertificateRequest offers fails the handshake with a
+  `handshake_failure` alert and an error that names the key type and the
+  offered algorithms, e.g. `tls: the server's CertificateRequest offers no
+  signature algorithm for the client key (RSA key; server offers 0x0403)`. This
+  now holds for RSA and ECDSA keys as it already did for GOST ones. The client
+  used to send an empty Certificate and continue, so a server that only
+  requests a certificate completed the handshake without client
+  authentication and neither side noticed. `crypto/tls` still continues
+  anonymously there; this is a deliberate divergence. An ECDSA key on a curve
+  other than P-256, P-384 or P-521, such as P-224, is rejected at handshake
+  start, as an unsupported key type already was (#26).
 
 ### Fixed
 
