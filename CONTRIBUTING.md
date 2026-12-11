@@ -85,6 +85,20 @@ go test -tags gostengine -run TestGOSTEngineInterop ./...
 
 CI builds the engine explicitly, so the job fails rather than silently skips.
 
+Without the engine on the host, run the test in a container.
+`testdata/gost-engine/Dockerfile` builds an image with Go, OpenSSL 3 and
+gost-engine, the same engine CI uses. The same image regenerates the test
+fixtures that OpenSSL makes. Run the container as the host user, so that
+files it writes into the checkout or the module cache are not owned by root:
+
+```sh
+docker build -t gostls-gost-engine:v3.0.3 testdata/gost-engine
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD":/src -v "$(go env GOMODCACHE)":/go/pkg/mod -w /src \
+  gostls-gost-engine:v3.0.3 \
+  go test -tags gostengine -run TestGOSTEngineInterop -count=1 .
+```
+
 ### Fuzzing
 
 Robustness fuzzers guard the attacker-facing wire parsers
