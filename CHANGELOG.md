@@ -40,6 +40,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   `ecdsa_secp521r1_sha512` (`0x0603`), as `crypto/tls` does. The ClientHello
   offers that algorithm too, so a server may sign its ServerKeyExchange with
   it (#26).
+- `X509KeyPair` and `LoadX509KeyPair` build a `Certificate` for mutual TLS
+  from PEM, as their `crypto/tls` namesakes do: every `CERTIFICATE` block
+  becomes the chain, the key may be PKCS#1, SEC 1 or PKCS#8 — RSA, ECDSA, or
+  GOST R 34.10-2012 as gost-engine writes it — and must match the leaf, which
+  is set as `Leaf`. `X509KeyPairWithPasswords` does the same for a
+  password-protected key, trying the passwords in order; a wrong password is
+  reported as `ErrIncorrectPassword` (#5).
 
 ### Changed
 

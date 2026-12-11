@@ -80,6 +80,7 @@ const (
 // Certificate holds a certificate chain and its private key.
 // The field layout matches crypto/tls.Certificate, so a value built for
 // crypto/tls can be assigned field by field without reshaping.
+// X509KeyPair and LoadX509KeyPair build one from PEM-encoded files.
 type Certificate struct {
 	// Certificate holds the DER-encoded certificate chain: the leaf first,
 	// followed by any intermediates needed to let the peer build a path to a
@@ -389,7 +390,7 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 					break
 				}
 
-				if pemBlock.Type == "CERTIFICATE" {
+				if pemBlock.Type == pemTypeCertificate {
 					hasCertBlock = true
 					break
 				}
@@ -537,11 +538,7 @@ func checkGOSTClientKey(key *x509gost.PrivateKey, leafDER []byte) error {
 		return errCertGOSTLeafNotGOST
 	}
 
-	// The algorithm and the point, not PublicKey.Equal: Equal also compares
-	// the curve OID, and one curve goes by more than one OID (CryptoPro-A is
-	// TC26 256-bit paramSetB), so a certificate and a key written by different
-	// tools could name it differently.
-	if pub.Algorithm != leafPub.Algorithm || !bytes.Equal(pub.Raw, leafPub.Raw) {
+	if !gostPublicKeysMatch(pub, leafPub) {
 		return errCertGOSTKeyMismatch
 	}
 

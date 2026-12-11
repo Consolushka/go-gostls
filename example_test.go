@@ -167,6 +167,69 @@ func ExampleCipherSuitesFromOpenSSL() {
 	// not implemented: [ECDHE-ECDSA-AES256-CCM]
 }
 
+// ExampleLoadX509KeyPair loads a client certificate for mutual TLS: the chain
+// file holds the leaf and its intermediate CA, and the key is a GOST
+// R 34.10-2012 key written by OpenSSL with gost-engine.
+func ExampleLoadX509KeyPair() {
+	cert, err := gostls.LoadX509KeyPair("testdata/keypair/gost256.crt", "testdata/privatekey/gost256.pk8.pem")
+	if err != nil {
+		fmt.Println("load:", err)
+
+		return
+	}
+
+	fmt.Println(len(cert.Certificate), cert.Leaf.Subject.CommonName)
+	fmt.Printf("%T\n", cert.PrivateKey)
+
+	// The pair goes into the configuration as it is:
+	//
+	//	cfg := &gostls.Config{Certificates: []gostls.Certificate{cert}}
+
+	// Output:
+	// 1 gost256 client
+	// *x509gost.PrivateKey
+}
+
+// ExampleX509KeyPairWithPasswords loads a certificate chain and a
+// password-protected key, trying a configured password and then the lines of
+// a password file, as OpenSSL-based programs do.
+func ExampleX509KeyPairWithPasswords() {
+	certPEM, err := os.ReadFile("testdata/keypair/p256-chain.crt")
+	if err != nil {
+		fmt.Println("read:", err)
+
+		return
+	}
+
+	keyPEM, err := os.ReadFile("testdata/privatekey/p256-pbes2-aes128-sha1.pem")
+	if err != nil {
+		fmt.Println("read:", err)
+
+		return
+	}
+
+	_, err = gostls.X509KeyPair(certPEM, keyPEM)
+	fmt.Println(errors.Is(err, gostls.ErrIncorrectPassword))
+
+	password := "wrong"
+	passwordFile := []string{"also-wrong", "secret"}
+
+	cert, err := gostls.X509KeyPairWithPasswords(certPEM, keyPEM, append([]string{password}, passwordFile...)...)
+	if err != nil {
+		fmt.Println("load:", err)
+
+		return
+	}
+
+	fmt.Println(len(cert.Certificate), cert.Leaf.Subject.CommonName)
+	fmt.Printf("%T\n", cert.PrivateKey)
+
+	// Output:
+	// true
+	// 2 p256 client
+	// *ecdsa.PrivateKey
+}
+
 // ExampleDecryptPrivateKeyPEM loads a password-protected key the way an
 // OpenSSL-based program does with a password and a password file: the
 // candidates are tried in order. The key here was written by

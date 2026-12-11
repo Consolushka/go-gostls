@@ -52,16 +52,40 @@
 // [Config.RootCAPEMs]; GOST-signed server certificates are verified against
 // [Config.GOSTRoots].
 //
+// # Client certificates
+//
+// For mutual TLS, [X509KeyPair] and [LoadX509KeyPair] build a [Certificate]
+// from PEM the way their crypto/tls namesakes do: the whole chain, an RSA,
+// ECDSA or GOST R 34.10-2012 key in PKCS#1, SEC 1 or PKCS#8, checked against
+// the leaf certificate:
+//
+//	cert, err := gostls.LoadX509KeyPair("client.crt", "client.key")
+//	if err != nil {
+//		return err
+//	}
+//
+//	cfg.Certificates = []gostls.Certificate{cert}
+//
 // # Password-protected keys
 //
-// [DecryptPrivateKeyPEM] decrypts a client key encrypted by OpenSSL or
-// gost-engine — PKCS#8 with PBKDF2 or scrypt, or the legacy PEM encryption —
-// trying a list of passwords in order, and returns its DER for the parser its
-// [PrivateKeyFormat] names:
+// [X509KeyPairWithPasswords] takes a key encrypted by OpenSSL or gost-engine —
+// PKCS#8 with PBKDF2 or scrypt, or the legacy PEM encryption — and tries a
+// list of passwords in order, the way OpenSSL-based programs try a password
+// and then a password file:
 //
-//	der, format, err := gostls.DecryptPrivateKeyPEM(keyPEM, append([]string{password}, filePasswords...)...)
+//	passwords := append([]string{password}, filePasswords...)
+//
+//	cert, err := gostls.X509KeyPairWithPasswords(certPEM, keyPEM, passwords...)
 //	if err != nil {
 //		return err // errors.Is(err, gostls.ErrIncorrectPassword) for a wrong password.
+//	}
+//
+// [DecryptPrivateKeyPEM] does the decryption alone and returns the key's DER
+// for the parser its [PrivateKeyFormat] names:
+//
+//	der, format, err := gostls.DecryptPrivateKeyPEM(keyPEM, passwords...)
+//	if err != nil {
+//		return err
 //	}
 //
 //	key, err := x509.ParsePKCS8PrivateKey(der) // For gostls.PrivateKeyFormatPKCS8.

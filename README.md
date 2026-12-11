@@ -69,6 +69,19 @@ if len(unsupported) > 0 {
 cfg.CipherSuites = ids
 ```
 
+For mutual TLS, load the client certificate chain and its RSA, ECDSA or GOST
+key from PEM, as with `crypto/tls`; `X509KeyPairWithPasswords` takes an
+encrypted key:
+
+```go
+cert, err := gostls.LoadX509KeyPair("client.crt", "client.key")
+if err != nil {
+	return err
+}
+
+cfg.Certificates = []gostls.Certificate{cert}
+```
+
 ## Documentation
 
 Full API reference:
