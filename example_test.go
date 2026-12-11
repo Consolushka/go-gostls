@@ -7,10 +7,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"time"
 
 	stdtls "crypto/tls"
@@ -126,6 +128,51 @@ func ExampleCipherSuitesFromOpenSSL() {
 	// 0xC02B
 	// 0xC100
 	// not implemented: [ECDHE-ECDSA-AES256-CCM]
+}
+
+// ExampleDecryptPrivateKeyPEM loads a password-protected key the way an
+// OpenSSL-based program does with a password and a password file: the
+// candidates are tried in order. The key here was written by
+// `openssl genpkey -algorithm RSA -aes256`.
+func ExampleDecryptPrivateKeyPEM() {
+	keyPEM, err := os.ReadFile("testdata/privatekey/rsa2048-genpkey-aes256.pem")
+	if err != nil {
+		fmt.Println("read:", err)
+
+		return
+	}
+
+	_, _, err = gostls.DecryptPrivateKeyPEM(keyPEM, "wrong")
+	fmt.Println(errors.Is(err, gostls.ErrIncorrectPassword))
+
+	// The configured password first, then each line of a password file.
+	der, format, err := gostls.DecryptPrivateKeyPEM(keyPEM, "wrong", "also-wrong", "secret")
+	if err != nil {
+		fmt.Println("decrypt:", err)
+
+		return
+	}
+
+	// The DER goes to the parser its format names; the result is ready for
+	// Certificate.PrivateKey.
+	if format != gostls.PrivateKeyFormatPKCS8 {
+		fmt.Println("unexpected format:", format)
+
+		return
+	}
+
+	key, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		fmt.Println("parse:", err)
+
+		return
+	}
+
+	fmt.Printf("%s %T\n", format, key)
+
+	// Output:
+	// true
+	// PKCS#8 *rsa.PrivateKey
 }
 
 // ExampleAllSuites iterates the registered cipher suites. The order is stable

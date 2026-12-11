@@ -51,4 +51,18 @@
 // Ordinary chains are verified against [Config.RootCAs] or
 // [Config.RootCAPEMs]; GOST-signed server certificates are verified against
 // [Config.GOSTRoots].
+//
+// # Password-protected keys
+//
+// [DecryptPrivateKeyPEM] decrypts a client key encrypted by OpenSSL or
+// gost-engine — PKCS#8 with PBKDF2 or scrypt, or the legacy PEM encryption —
+// trying a list of passwords in order, and returns its DER for the parser its
+// [PrivateKeyFormat] names:
+//
+//	der, format, err := gostls.DecryptPrivateKeyPEM(keyPEM, append([]string{password}, filePasswords...)...)
+//	if err != nil {
+//		return err // errors.Is(err, gostls.ErrIncorrectPassword) for a wrong password.
+//	}
+//
+//	key, err := x509.ParsePKCS8PrivateKey(der) // For gostls.PrivateKeyFormatPKCS8.
 package gostls

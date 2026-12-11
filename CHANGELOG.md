@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   `@STRENGTH`, `@SECLEVEL=n` and the GOST suite names are evaluated as
   OpenSSL 3.0 with gost-engine evaluates them, and the suites OpenSSL would
   offer that this package does not implement are reported (#35).
+- `DecryptPrivateKeyPEM` decrypts a password-protected private key, trying the
+  given passwords in order as OpenSSL-based programs try a password and a
+  password file, and returns its DER and format (`PrivateKeyFormat`: PKCS#8,
+  PKCS#1 or SEC1). It understands PKCS#8 `ENCRYPTED PRIVATE KEY` with PBES2 —
+  PBKDF2 with HMAC-SHA1/SHA-2 or scrypt, and AES-CBC or DES-EDE3-CBC, which is
+  what OpenSSL 3 writes, and the GOST forms gost-engine writes: GOST 28147-89
+  CFB, Kuznyechik and Magma CTR-ACPKM, with HMAC-Streebog or HMAC-GOST
+  R 34.11-94 — as well as the legacy `Proc-Type: 4,ENCRYPTED` PEM encryption.
+  The cost of PBKDF2 and scrypt is capped against crafted keys. A wrong
+  password is reported as `ErrIncorrectPassword`. Unencrypted keys pass
+  through (#34).
 
 ### Changed
 
