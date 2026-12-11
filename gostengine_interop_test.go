@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -239,6 +240,138 @@ func TestGOSTEngineInterop(t *testing.T) {
 	}
 }
 
+// gostEngineClientCerts are the client certificates in testdata/gostclient,
+// issued by testdata/gostclient/ca.crt, one per GOST R 34.10-2012 parameter
+// set worth telling apart: the CryptoPro 256-bit curves A and B, the TC26
+// 256-bit twisted Edwards curve A, and the TC26 512-bit curves A and C (C is
+// twisted Edwards). They were generated with OpenSSL 3.0.22 and gost-engine
+// v3.0.3:
+//
+//	openssl req -x509 -newkey gost2012_256 -pkeyopt paramset:A -nodes \
+//	  -keyout ca.key -out ca.crt -days 3650 -subj /CN=gostls-client-ca
+//	openssl req -newkey gost2012_<bits> -pkeyopt paramset:<set> -nodes \
+//	  -keyout client<name>.key -out client<name>.csr -subj /CN=gostls-client<name>
+//	openssl x509 -req -in client<name>.csr -CA ca.crt -CAkey ca.key \
+//	  -set_serial 0x<random> -out client<name>.crt -days 3650 -extfile client.ext
+//
+// where client.ext holds basicConstraints = critical, CA:FALSE, keyUsage =
+// critical, digitalSignature and extendedKeyUsage = clientAuth, and <set> is
+// A, B, TCA, A and C. The CA key is not kept.
+var gostEngineClientCerts = []string{"client256a", "client256b", "client256tca", "client512a", "client512c"}
+
+// gostEngineGet runs a GET over a gostls connection to an `s_server -www` and
+// returns the page it serves, which describes the session, client certificate
+// included.
+func gostEngineGet(ctx context.Context, t *testing.T, addr string, cfg *gostls.Config) (string, error) {
+	t.Helper()
+
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	conn, err := (&gostls.Dialer{Config: cfg}).DialContext(dialCtx, "tcp", addr)
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	_, err = conn.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
+	testutil.NoErr(t, err, "write")
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	page, err := io.ReadAll(conn)
+	testutil.NoErr(t, err, "read response")
+
+	return string(page), nil
+}
+
+// TestGOSTEngineInterop_ClientAuth authenticates the client with a certificate
+// on a GOST key to an `s_server -Verify 1`, for every GOST suite and key size:
+// OpenSSL has to accept the CertificateVerify signature. The negative cases
+// cover a server that rejects the certificate and one that offers no GOST
+// signature algorithm.
+func TestGOSTEngineInterop_ClientAuth(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	openssl, conf := gostEngineEnv(ctx, t, dir)
+	certPEM, certPath, keyPath := gostServerCert(ctx, t, openssl, conf, dir)
+	roots := gostRoots(t, certPEM)
+
+	clientCA, err := filepath.Abs(filepath.Join("testdata", "gostclient", "ca.crt"))
+	testutil.NoErr(t, err, "client CA path")
+
+	for _, sc := range gostEngineSuites {
+		config := func(name string) *gostls.Config {
+			return &gostls.Config{
+				ServerName:   "localhost",
+				GOSTRoots:    roots,
+				CipherSuites: []uint16{sc.gostlsSuiteID},
+				Certificates: []gostls.Certificate{loadGOSTClientCertificate(t, name)},
+			}
+		}
+
+		for _, name := range gostEngineClientCerts {
+			t.Run(sc.opensslCipher+"/"+name, func(t *testing.T) {
+				t.Parallel()
+
+				// Arrange.
+				cfg := config(name)
+				addr := startGOSTServer(ctx, t, openssl, conf, sc.opensslCipher, certPath, keyPath,
+					"-Verify", "1", "-verify_return_error", "-CAfile", clientCA)
+
+				// Act.
+				page, err := gostEngineGet(ctx, t, addr, cfg)
+
+				// Assert.
+				testutil.NoErr(t, err, "gostls dial/handshake with a GOST client certificate")
+
+				if !strings.Contains(page, "Subject: CN=gostls-"+name) {
+					t.Fatalf("s_server did not report the client certificate; page:\n%s", page)
+				}
+			})
+		}
+
+		// The server trusts only its own certificate, not the client CA. Without
+		// -verify_return_error s_server would log the failure and go on.
+		t.Run(sc.opensslCipher+"/UntrustedClientCert", func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			cfg := config("client256a")
+			addr := startGOSTServer(ctx, t, openssl, conf, sc.opensslCipher, certPath, keyPath,
+				"-Verify", "1", "-verify_return_error", "-CAfile", certPath)
+
+			// Act.
+			_, err := gostEngineGet(ctx, t, addr, cfg)
+
+			// Assert.
+			opErr := testutil.ErrAs[*net.OpError](t, err, "handshake with an untrusted client certificate")
+			testutil.Equal(t, opErr.Op, "remote error", "error Op")
+		})
+
+		// OpenSSL cannot name a GOST algorithm in -client_sigalgs, so this
+		// CertificateRequest offers ECDSA and RSA only.
+		t.Run(sc.opensslCipher+"/NoGOSTSigAlg", func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			cfg := config("client512a")
+			addr := startGOSTServer(ctx, t, openssl, conf, sc.opensslCipher, certPath, keyPath,
+				"-Verify", "1", "-verify_return_error", "-CAfile", clientCA,
+				"-client_sigalgs", "ECDSA+SHA256:RSA+SHA256")
+
+			// Act.
+			_, err := gostEngineGet(ctx, t, addr, cfg)
+
+			// Assert.
+			testutil.ErrContains(t, err, "offers no signature algorithm for the GOST client key", "handshake")
+		})
+	}
+}
+
 const (
 	// acceptLine is what `openssl s_server` prints on stdout once its listening
 	// socket is bound.
@@ -248,9 +381,9 @@ const (
 	serverStartAttempts = 3
 )
 
-// startGOSTServer launches an `openssl s_server` pinned to a single GOST cipher
-// and returns the address to dial once it is listening. The server is killed
-// via t.Cleanup.
+// startGOSTServer launches an `openssl s_server` pinned to a single GOST cipher,
+// with extraArgs appended to its command line, and returns the address to dial
+// once it is listening. The server is killed via t.Cleanup.
 //
 // Readiness comes from the ACCEPT line, not from probing the port: s_server
 // accepts a probe connection and starts a handshake on it, and `-www` serves
@@ -261,18 +394,22 @@ const (
 // freePort holds a port only long enough to read its number, so a sibling
 // parallel subtest can take it before the bind. s_server then exits without
 // printing ACCEPT; retry on a fresh port.
-func startGOSTServer(ctx context.Context, t *testing.T, openssl, conf, cipher, certPath, keyPath string) string {
+func startGOSTServer(
+	ctx context.Context, t *testing.T, openssl, conf, cipher, certPath, keyPath string, extraArgs ...string,
+) string {
 	t.Helper()
 
 	for attempt := 1; ; attempt++ {
 		port := freePort(ctx, t)
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
-		srv := exec.CommandContext(ctx, openssl,
+		args := append([]string{
 			"s_server", "-accept", strconv.Itoa(port),
 			"-cert", certPath, "-key", keyPath,
 			"-tls1_2", "-cipher", cipher, "-www",
-		)
+		}, extraArgs...)
+
+		srv := exec.CommandContext(ctx, openssl, args...)
 
 		srv.Env = append(os.Environ(), "OPENSSL_CONF="+conf)
 

@@ -134,6 +134,15 @@ var (
 	errUnexpectedCertReqType  = errors.New("tls: unexpected CertificateRequest type")
 )
 
+// GOST client authentication errors.
+var (
+	errNoGOSTClientSigAlg = errors.New(
+		"tls: the server's CertificateRequest offers no signature algorithm for the GOST client key",
+	)
+	errGOSTSigAlgKeyMismatch = errors.New("tls: CertificateVerify: GOST signature algorithm does not fit the key")
+	errGOSTSignatureLength   = errors.New("tls: CertificateVerify: GOST signature has the wrong length")
+)
+
 // GOST key exchange errors.
 var (
 	errGOSTNeedGOSTCert     = errors.New("tls: GOST key exchange requires a GOST server certificate")

@@ -92,9 +92,11 @@ linters:
           - gochecknoglobals
 
       # Read-only tables that const cannot express: asn1.ObjectIdentifier is a
-      # slice, the meshing key is an array (RFC 4357 section 2.3.2), and the
-      # advertised signature algorithms and cipher-name set are a slice and a map.
-      - path: internal/(ke/vkogost|record/protection_gost|handshake/client)\.go
+      # slice, the meshing key is an array (RFC 4357 section 2.3.2), the
+      # advertised signature algorithms and cipher-name set are a slice and a
+      # map, and the GOST client-authentication algorithms are structs and a
+      # slice of them.
+      - path: internal/(ke/vkogost|record/protection_gost|handshake/client|handshake/client_auth_gost)\.go
         linters:
           - gochecknoglobals
 

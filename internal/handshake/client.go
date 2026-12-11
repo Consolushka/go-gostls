@@ -12,6 +12,8 @@ import (
 	"net"
 	"slices"
 
+	"github.com/tarantool/go-gostcrypto/x509gost"
+
 	"github.com/tarantool/go-gostls/internal/ke"
 	"github.com/tarantool/go-gostls/internal/record"
 	"github.com/tarantool/go-gostls/internal/suites"
@@ -26,7 +28,8 @@ type ClientCertificate struct {
 	// least one entry and no entry may be empty. The caller validates this.
 	RawChain [][]byte
 	// PrivateKey is the private key corresponding to the leaf certificate's
-	// public key. Must be *rsa.PrivateKey or *ecdsa.PrivateKey.
+	// public key. Must be *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST
+	// R 34.10-2012 *x509gost.PrivateKey.
 	PrivateKey crypto.PrivateKey
 }
 
@@ -44,9 +47,8 @@ const (
 )
 
 // clientSigAlgsAdvertised is the single source of truth for the
-// SignatureAlgorithms extension sent in ClientHello. selectClientSigAlg iterates
-// this list to find the first entry that the server also supports and is
-// compatible with the client key. sendClientHello references the same slice.
+// SignatureAlgorithms extension sent in ClientHello, and so for the algorithms
+// a ServerKeyExchange signature may use. sendClientHello references this slice.
 var clientSigAlgsAdvertised = []SigAndHash{
 	{Hash: sigHashByte, Sig: sigAlgRSA},     // rsa_pkcs1_sha256.
 	{Hash: sigHashSHA384, Sig: sigAlgRSA},   // rsa_pkcs1_sha384.
@@ -70,6 +72,18 @@ func sigAlgAdvertised(hashAlg, sigAlg uint8) bool {
 
 	return false
 }
+
+// clientAuthSigAlgs lists, in order of preference, the algorithms the client
+// can sign CertificateVerify with. selectClientSigAlg iterates it to find the
+// first entry the server also supports and the client key can produce.
+//
+// It extends clientSigAlgsAdvertised with the GOST algorithms, which serve
+// client authentication only. They stay out of the ClientHello: the server
+// checks the CertificateVerify algorithm against the list it sent in its own
+// CertificateRequest, not against the ClientHello (OpenSSL 3.0 does so in
+// tls12_check_peer_sigalg), and offering them there would also widen what
+// verifyServerKeyExchange accepts.
+var clientAuthSigAlgs = slices.Concat(clientSigAlgsAdvertised, gostClientAuthAlgs)
 
 // availableCipherNames is the set of cipher names negotiable by the default
 // client configuration. GOST suites are registered in every build (clean-room
@@ -1011,8 +1025,8 @@ func hashForSigAlg(hashByte uint8) (crypto.Hash, error) {
 	}
 }
 
-// selectClientSigAlg iterates clientSigAlgsAdvertised and returns the first
-// entry that:
+// selectClientSigAlg iterates clientAuthSigAlgs and returns the first entry
+// that:
 //  1. Appears in c.certReq.SupportedSignatureAlgs, and
 //  2. Is compatible with c.params.Certificates[0].PrivateKey.
 //
@@ -1020,6 +1034,8 @@ func hashForSigAlg(hashByte uint8) (crypto.Hash, error) {
 //   - *rsa.PrivateKey → sig 0x01 (rsa_pkcs1)
 //   - *ecdsa.PrivateKey with P-256 → {hash 0x04, sig 0x03} (sha256+ecdsa)
 //   - *ecdsa.PrivateKey with P-384 → {hash 0x05, sig 0x03} (sha384+ecdsa)
+//   - *x509gost.PrivateKey, GOST R 34.10-2012: 256-bit → 0x0840 or 0xeeee;
+//     512-bit → 0x0841 or 0xefef
 //
 // Returns (alg, true) on match; (zero, false) when no match is possible.
 func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
@@ -1048,6 +1064,8 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 			}
 
 			return false
+		case *x509gost.PrivateKey:
+			return gostKeyFits(k, alg)
 		default:
 			return false
 		}
@@ -1059,8 +1077,8 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 		serverHas[sa] = true
 	}
 
-	// Iterate our advertised list in order; return the first match.
-	for _, alg := range clientSigAlgsAdvertised {
+	// Iterate our list in order of preference; return the first match.
+	for _, alg := range clientAuthSigAlgs {
 		if serverHas[alg] && keyCompatible(alg) {
 			return alg, true
 		}
@@ -1076,11 +1094,22 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 //   - Otherwise: emits a Certificate carrying Certificates[0].RawChain in full
 //     (leaf first, then intermediates) and returns (true, nil).
 //
+// The exception is a GOST key that fits none of the server's algorithms: the
+// handshake fails with a handshake_failure alert instead of going on without
+// client authentication. A GOST key is configured for a GOST server, so a
+// request that cannot be met with it is a misconfiguration to report, not a
+// reason to authenticate anonymously.
+//
 // The message is appended to the transcript in either case.
 func (c *ClientState) sendClientCertificate() (sent bool, err error) {
-	alg, algOK := c.selectClientSigAlg()
+	_, algOK := c.selectClientSigAlg()
 
-	_ = alg
+	if !algOK && len(c.params.Certificates) > 0 {
+		if _, isGOST := c.params.Certificates[0].PrivateKey.(*x509gost.PrivateKey); isGOST {
+			return false, c.fatal(record.AlertHandshakeFailure, fmt.Errorf("%w (server offers %s)",
+				errNoGOSTClientSigAlg, formatSigAlgs(c.certReq.SupportedSignatureAlgs)))
+		}
+	}
 
 	var certMsg *Certificate
 
@@ -1115,34 +1144,21 @@ func (c *ClientState) sendClientCertificate() (sent bool, err error) {
 // The digest is computed over the transcript *before* the CertificateVerify
 // itself is appended (invariant per RFC 5246 §7.4.8).
 func (c *ClientState) sendCertificateVerify(alg SigAndHash) error {
-	cryptoHash, err := hashForSigAlg(alg.Hash)
-	if err != nil {
-		return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify: %w", err))
-	}
-
-	digest, err := c.transcript.Sum(cryptoHash.New)
-	if err != nil {
-		return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify transcript sum: %w", err))
-	}
-
 	key := c.params.Certificates[0].PrivateKey
 
-	var sig []byte
+	var (
+		sig []byte
+		err error
+	)
 
-	switch k := key.(type) {
-	case *rsa.PrivateKey:
-		sig, err = rsa.SignPKCS1v15(c.params.Rand, k, cryptoHash, digest)
-		if err != nil {
-			return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify RSA sign: %w", err))
-		}
-	case *ecdsa.PrivateKey:
-		sig, err = ecdsa.SignASN1(c.params.Rand, k, digest)
-		if err != nil {
-			return c.fatal(record.AlertInternalError, fmt.Errorf("tls: CertificateVerify ECDSA sign: %w", err))
-		}
-	default:
-		return c.fatal(record.AlertInternalError,
-			fmt.Errorf("%w %T", errUnsupportedKeyType, key))
+	if gostKey, ok := key.(*x509gost.PrivateKey); ok {
+		sig, err = c.signGOSTCertificateVerify(gostKey, alg)
+	} else {
+		sig, err = c.signCertificateVerify(key, alg)
+	}
+
+	if err != nil {
+		return c.fatal(record.AlertInternalError, err)
 	}
 
 	cv := &CertificateVerify{Algorithm: alg, Signature: sig}
@@ -1160,6 +1176,39 @@ func (c *ClientState) sendCertificateVerify(alg SigAndHash) error {
 	c.transcript.Write(env)
 
 	return nil
+}
+
+// signCertificateVerify signs the transcript with an RSA or ECDSA key using
+// alg and returns the signature.
+func (c *ClientState) signCertificateVerify(key crypto.PrivateKey, alg SigAndHash) ([]byte, error) {
+	cryptoHash, err := hashForSigAlg(alg.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("tls: CertificateVerify: %w", err)
+	}
+
+	digest, err := c.transcript.Sum(cryptoHash.New)
+	if err != nil {
+		return nil, fmt.Errorf("tls: CertificateVerify transcript sum: %w", err)
+	}
+
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		sig, err := rsa.SignPKCS1v15(c.params.Rand, k, cryptoHash, digest)
+		if err != nil {
+			return nil, fmt.Errorf("tls: CertificateVerify RSA sign: %w", err)
+		}
+
+		return sig, nil
+	case *ecdsa.PrivateKey:
+		sig, err := ecdsa.SignASN1(c.params.Rand, k, digest)
+		if err != nil {
+			return nil, fmt.Errorf("tls: CertificateVerify ECDSA sign: %w", err)
+		}
+
+		return sig, nil
+	default:
+		return nil, fmt.Errorf("%w %T", errUnsupportedKeyType, key)
+	}
 }
 
 // expandKeys derives the key material and constructs send/recv Protectors.

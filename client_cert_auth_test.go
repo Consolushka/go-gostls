@@ -6,16 +6,23 @@ package gostls_test
 // tls.Config.Certificates → ClientParams.Certificates plumbing.
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/tarantool/go-gostcrypto/x509gost"
 
 	"github.com/tarantool/go-gostls"
 	"github.com/tarantool/go-gostls/internal/record"
@@ -67,6 +74,30 @@ func newTestClientRSACert(t *testing.T) (*rsa.PrivateKey, []byte, *x509.Certific
 	testutil.NoErr(t, err, "parse client cert")
 
 	return key, der, cert
+}
+
+// loadGOSTClientCertificate loads a client certificate on a GOST key from
+// testdata/gostclient: name.crt and the PKCS#8 key name.key, both written by
+// OpenSSL with gost-engine.
+func loadGOSTClientCertificate(t *testing.T, name string) gostls.Certificate {
+	t.Helper()
+
+	readPEM := func(file string) []byte {
+		data, err := os.ReadFile(filepath.Join("testdata", "gostclient", file)) //nolint:gosec // A fixture path.
+		testutil.NoErr(t, err, "read "+file)
+
+		block, _ := pem.Decode(data)
+		if block == nil {
+			t.Fatalf("%s: no PEM block", file)
+		}
+
+		return block.Bytes
+	}
+
+	key, err := x509gost.ParsePKCS8PrivateKey(readPEM(name + ".key"))
+	testutil.NoErr(t, err, "ParsePKCS8PrivateKey "+name)
+
+	return gostls.Certificate{Certificate: [][]byte{readPEM(name + ".crt")}, PrivateKey: key}
 }
 
 // clientAuthServerResult holds the outcome of the scripted server side.
@@ -488,6 +519,162 @@ func TestClient_Handshake_WithCertAuth_VerifiesSignature(t *testing.T) {
 		t.Errorf("CertificateVerify signature invalid: %v", err)
 	} else {
 		t.Log("CertificateVerify signature verified successfully")
+	}
+}
+
+// TestClient_Handshake_WithCertAuth_GOSTKey tests that a client certificate on
+// a GOST key is sent with a CertificateVerify under the RFC 9189 algorithm of
+// the key's size.
+func TestClient_Handshake_WithCertAuth_GOSTKey(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	for _, tc := range []struct {
+		name    string
+		alg     [2]uint8
+		sigSize int
+	}{
+		{"client256a", [2]uint8{0x08, 0x40}, 64},
+		{"client512a", [2]uint8{0x08, 0x41}, 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			suite, ok := suites.LookupByName("AES128-SHA256")
+			testutil.Ok(t, ok, `LookupByName("AES128-SHA256")`)
+
+			clientConn, serverConn := net.Pipe()
+
+			defer func() { _ = clientConn.Close() }()
+
+			resCh := make(chan clientAuthServerResult, 1)
+
+			go func() {
+				defer func() { _ = serverConn.Close() }()
+
+				resCh <- runServerWithCertReq(t, serverConn, suite, [32]byte{0xA1},
+					[][2]uint8{{0x04, 0x01}, {0x08, 0x40}, {0x08, 0x41}, {0xee, 0xee}, {0xef, 0xef}})
+			}()
+
+			config := &gostls.Config{
+				ServerName:   "test.example.com",
+				RootCAs:      rootCAsForTest(t),
+				Certificates: []gostls.Certificate{loadGOSTClientCertificate(t, tc.name)},
+			}
+
+			// Act.
+			err := gostls.NewConn(clientConn, config).Handshake()
+
+			// Assert.
+			testutil.NoErr(t, err, "handshake")
+
+			res := <-resCh
+			testutil.NoErr(t, res.err, "server")
+			testutil.Ok(t, res.certVerifySeen, "CertificateVerify sent")
+			testutil.Equal(t, res.cvAlg, tc.alg, "CertificateVerify algorithm")
+			testutil.Len(t, res.cvSig, tc.sigSize, "CertificateVerify signature")
+		})
+	}
+}
+
+// TestClient_Handshake_WithCertAuth_GOSTKeyNoGOSTAlg tests that a GOST client
+// key and a server that offers no GOST algorithm fail the handshake with an
+// error naming the problem, rather than completing it without client
+// authentication.
+func TestClient_Handshake_WithCertAuth_GOSTKeyNoGOSTAlg(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	// Arrange.
+	suite, ok := suites.LookupByName("AES128-SHA256")
+	testutil.Ok(t, ok, `LookupByName("AES128-SHA256")`)
+
+	clientConn, serverConn := net.Pipe()
+
+	defer func() { _ = clientConn.Close() }()
+
+	resCh := make(chan clientAuthServerResult, 1)
+
+	go func() {
+		defer func() { _ = serverConn.Close() }()
+
+		resCh <- runServerWithCertReq(t, serverConn, suite, [32]byte{0xA2}, [][2]uint8{{0x04, 0x01}, {0x04, 0x03}})
+	}()
+
+	config := &gostls.Config{
+		ServerName:   "test.example.com",
+		RootCAs:      rootCAsForTest(t),
+		Certificates: []gostls.Certificate{loadGOSTClientCertificate(t, "client256a")},
+	}
+
+	// Act.
+	err := gostls.NewConn(clientConn, config).Handshake()
+
+	// Assert.
+	testutil.ErrContains(t, err, "offers no signature algorithm for the GOST client key", "handshake")
+	testutil.ErrContains(t, err, "server offers 0x0401, 0x0403", "handshake")
+
+	// The scripted server reads on after the alert; closing ends its read.
+	_ = clientConn.Close()
+
+	res := <-resCh
+	testutil.WantErr(t, res.err, "server: the client sent an alert instead of its Certificate")
+}
+
+// TestClient_Config_ClientCerts_GOSTKeyRejected tests that a GOST key the
+// handshake cannot use, or one that does not belong to its leaf, is a hard
+// error at handshake start, before anything is sent.
+func TestClient_Config_ClientCerts_GOSTKeyRejected(t *testing.T) {
+	t.Parallel()
+
+	key256 := loadGOSTClientCertificate(t, "client256a")
+	key512 := loadGOSTClientCertificate(t, "client512a")
+	_, rsaLeaf, _ := newTestClientRSACert(t)
+
+	key2001, err := x509gost.NewPrivateKey(x509gost.AlgoR341001, asn1.ObjectIdentifier{1, 2, 643, 2, 2, 35, 1},
+		bytes.Repeat([]byte{0x01}, 32))
+	testutil.NoErr(t, err, "NewPrivateKey(AlgoR341001)")
+
+	for _, tc := range []struct {
+		name string
+		cert gostls.Certificate
+		want string
+	}{
+		{
+			"KeyOfAnotherCert",
+			gostls.Certificate{Certificate: key256.Certificate, PrivateKey: key512.PrivateKey},
+			"GOST private key does not match the leaf certificate's public key",
+		},
+		{
+			"GOST2001Key",
+			gostls.Certificate{Certificate: key256.Certificate, PrivateKey: key2001},
+			"GOST R 34.10-2001 private keys are not supported",
+		},
+		{
+			"NonGOSTLeaf",
+			gostls.Certificate{Certificate: [][]byte{rsaLeaf}, PrivateKey: key256.PrivateKey},
+			"leaf certificate does not carry a GOST public key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange.
+			clientConn, serverConn := net.Pipe()
+
+			defer func() { _ = clientConn.Close() }()
+			defer func() { _ = serverConn.Close() }()
+
+			config := &gostls.Config{Certificates: []gostls.Certificate{tc.cert}, InsecureSkipVerify: true}
+
+			// Act.
+			err := gostls.NewConn(clientConn, config).Handshake()
+
+			// Assert.
+			testutil.ErrContains(t, err, "Certificates[0]", "handshake")
+			testutil.ErrContains(t, err, tc.want, "handshake")
+		})
 	}
 }
 

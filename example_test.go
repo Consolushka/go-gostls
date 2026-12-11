@@ -17,6 +17,8 @@ import (
 
 	stdtls "crypto/tls"
 
+	"github.com/tarantool/go-gostcrypto/x509gost"
+
 	"github.com/tarantool/go-gostls"
 	"github.com/tarantool/go-gostls/internal/testutil"
 )
@@ -89,6 +91,41 @@ func ExampleConfig_cipherSuites() {
 	fmt.Printf("offering 0x%04X (%d suite)\n", cfg.CipherSuites[0], len(cfg.CipherSuites))
 
 	// Output: offering 0xC100 (1 suite)
+}
+
+// ExampleCertificate_gostKey authenticates the client with a certificate on a
+// GOST R 34.10-2012 key, the files OpenSSL with the GOST engine writes. The
+// key is PKCS#8; x509gost.ParsePKCS8PrivateKey reads it.
+func ExampleCertificate_gostKey() {
+	certPEM := testutil.Must(os.ReadFile("testdata/gostclient/client256a.crt"))
+	keyPEM := testutil.Must(os.ReadFile("testdata/gostclient/client256a.key"))
+
+	certBlock, _ := pem.Decode(certPEM)
+	keyBlock, _ := pem.Decode(keyPEM)
+
+	key, err := x509gost.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		fmt.Println(err)
+
+		return
+	}
+
+	id, _ := gostls.LookupSuiteByName("GOST2012-KUZNYECHIK-KUZNYECHIKOMAC")
+
+	cfg := &gostls.Config{
+		ServerName:   "gost.example.com",
+		CipherSuites: []uint16{id},
+		Certificates: []gostls.Certificate{{
+			Certificate: [][]byte{certBlock.Bytes},
+			PrivateKey:  key,
+		}},
+	}
+
+	if pub, ok := key.Public().(*x509gost.PublicKey); ok {
+		fmt.Printf("%d client certificate on a %v key\n", len(cfg.Certificates), pub.Algorithm)
+	}
+
+	// Output: 1 client certificate on a GOST R 34.10-2012/256 key
 }
 
 // ExampleLookupSuiteByName resolves a suite name to its IANA cipher suite ID.

@@ -26,8 +26,21 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   The cost of PBKDF2 and scrypt is capped against crafted keys. A wrong
   password is reported as `ErrIncorrectPassword`. Unencrypted keys pass
   through (#34).
+- Mutual TLS with a GOST client key: `Certificate.PrivateKey` accepts a GOST
+  R 34.10-2012 `*x509gost.PrivateKey`, 256 or 512 bits, such as
+  `x509gost.ParsePKCS8PrivateKey` reads from a key written by OpenSSL with the
+  GOST engine. The CertificateVerify is signed with `gostr34102012_256` or
+  `gostr34102012_512` (RFC 9189), or with OpenSSL's older `0xeeee` / `0xefef`
+  code points when the server offers only those, in the byte order OpenSSL
+  with gost-engine uses. A GOST R 34.10-2001 key, or a key that does not match
+  its leaf certificate, fails the handshake at its start. If the server's
+  CertificateRequest offers no algorithm for the key, the handshake fails
+  instead of continuing without a client certificate (#33).
 
 ### Changed
+
+- go-gostcrypto is updated to v0.2.0, which provides `x509gost.PrivateKey`
+  (#33).
 
 ### Fixed
 

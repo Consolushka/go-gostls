@@ -30,7 +30,21 @@ var (
 	errRootCAPEMNoCerts = errors.New("tls: RootCAPEMs: no CERTIFICATE blocks found")
 	// errCertUnsupportedKeyType is wrapped with cert index and key type.
 	errCertUnsupportedKeyType = errors.New(
-		"tls: Certificates: PrivateKey has unsupported type; want *rsa.PrivateKey or *ecdsa.PrivateKey",
+		"tls: Certificates: PrivateKey has unsupported type; " +
+			"want *rsa.PrivateKey, *ecdsa.PrivateKey or *x509gost.PrivateKey",
+	)
+	// errCertGOST2001Key is wrapped with the cert index: TLS 1.2 client
+	// authentication here signs with GOST R 34.10-2012 keys only.
+	errCertGOST2001Key = errors.New(
+		"tls: Certificates: GOST R 34.10-2001 private keys are not supported; use a GOST R 34.10-2012 key",
+	)
+	// errCertGOSTLeafNotGOST is wrapped with the cert index when a GOST
+	// private key comes with a leaf that carries no GOST public key.
+	errCertGOSTLeafNotGOST = errors.New("tls: Certificates: leaf certificate does not carry a GOST public key")
+	// errCertGOSTKeyMismatch is wrapped with the cert index when a GOST private
+	// key does not belong to the leaf certificate.
+	errCertGOSTKeyMismatch = errors.New(
+		"tls: Certificates: GOST private key does not match the leaf certificate's public key",
 	)
 	// errCertEmptyChain is wrapped with the cert index.
 	errCertEmptyChain = errors.New("tls: Certificates: Certificate chain is empty")
@@ -68,6 +82,12 @@ type Certificate struct {
 
 	// PrivateKey is the private key corresponding to the leaf certificate's
 	// public key. Required when using mutual TLS (client authentication).
+	//
+	// It must be a *rsa.PrivateKey, a *ecdsa.PrivateKey (P-256 or P-384), or
+	// a GOST R 34.10-2012 *x509gost.PrivateKey with a 256-bit or 512-bit key,
+	// such as x509gost.ParsePKCS8PrivateKey returns for a key written by
+	// OpenSSL with the GOST engine. A GOST key must match the leaf
+	// certificate, which is checked at handshake start.
 	PrivateKey crypto.PrivateKey
 
 	// Leaf is the parsed leaf certificate, i.e. Certificate[0]. It is optional,
@@ -116,12 +136,21 @@ type Config struct {
 	// authentication. When the server sends a CertificateRequest during the
 	// handshake, the first entry in this slice is offered, chain included. If
 	// the server's requested signature algorithms do not include any algorithm
-	// supported by the key, an empty Certificate message is sent (which is
-	// valid per RFC 5246).
+	// supported by an RSA or ECDSA key, an empty Certificate message is sent
+	// (which is valid per RFC 5246); for a GOST key the handshake fails
+	// instead, see below.
 	//
-	// Each Certificate.PrivateKey must be *rsa.PrivateKey or *ecdsa.PrivateKey;
-	// any other type causes Handshake() to return a hard error. So does an
-	// empty Certificate chain or an empty entry within it.
+	// Each Certificate.PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey
+	// or a GOST R 34.10-2012 *x509gost.PrivateKey; any other type, and a GOST
+	// R 34.10-2001 key, causes Handshake() to return a hard error. So does an
+	// empty Certificate chain or an empty entry within it, and a GOST key that
+	// does not match its leaf certificate.
+	//
+	// A GOST key signs the CertificateVerify with gostr34102012_256 or
+	// gostr34102012_512 (RFC 9189), or with OpenSSL's older code points for
+	// them when the server offers only those. If the server offers none of
+	// the algorithms for the key's size, the handshake fails rather than
+	// continuing without a client certificate.
 	Certificates []Certificate
 
 	// ServerName is the server name sent in the SNI extension and used for
@@ -368,7 +397,10 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 // []handshake.ClientCertificate.
 //
 // Validation rules (hard errors — fail loud at handshake start):
-//   - PrivateKey must be *rsa.PrivateKey or *ecdsa.PrivateKey.
+//   - PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST
+//     R 34.10-2012 *x509gost.PrivateKey.
+//   - A GOST key must match the public key of the leaf, Certificate[0]: a
+//     mismatch would otherwise surface only as the server's decrypt_error.
 //   - Certificate must hold at least one entry, and every entry must be
 //     non-empty. The chain is what gets placed on the wire; a pre-populated
 //     Leaf is auxiliary metadata and does not substitute for the DER bytes.
@@ -389,6 +421,9 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 		switch cert.PrivateKey.(type) {
 		case *rsa.PrivateKey, *ecdsa.PrivateKey:
 			// OK.
+		case *x509gost.PrivateKey:
+			// Checked against the leaf below, once the chain is known to be
+			// non-empty.
 		default:
 			return nil, fmt.Errorf(
 				"tls: Certificates[%d].PrivateKey type %T: %w", i, cert.PrivateKey, errCertUnsupportedKeyType,
@@ -420,6 +455,13 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 			return nil, fmt.Errorf("tls: Certificates[%d].Certificate[0]: %w", i, err)
 		}
 
+		if gostKey, ok := cert.PrivateKey.(*x509gost.PrivateKey); ok {
+			err := checkGOSTClientKey(gostKey, cert.Certificate[0])
+			if err != nil {
+				return nil, fmt.Errorf("tls: Certificates[%d]: %w", i, err)
+			}
+		}
+
 		result = append(result, handshake.ClientCertificate{
 			RawChain:   cert.Certificate,
 			PrivateKey: cert.PrivateKey,
@@ -427,4 +469,37 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 	}
 
 	return result, nil
+}
+
+// checkGOSTClientKey checks that key is a GOST R 34.10-2012 key and belongs to
+// the leaf certificate leafDER.
+func checkGOSTClientKey(key *x509gost.PrivateKey, leafDER []byte) error {
+	pub, ok := key.Public().(*x509gost.PublicKey)
+	if !ok {
+		return fmt.Errorf("%w: public key type %T", errCertUnsupportedKeyType, key.Public())
+	}
+
+	if pub.Algorithm == x509gost.AlgoR341001 {
+		return errCertGOST2001Key
+	}
+
+	leaf, err := x509gost.ParseCertificate(leafDER)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errCertGOSTLeafNotGOST, err)
+	}
+
+	leafPub := leaf.GOSTPublicKey()
+	if leafPub == nil {
+		return errCertGOSTLeafNotGOST
+	}
+
+	// The algorithm and the point, not PublicKey.Equal: Equal also compares
+	// the curve OID, and one curve goes by more than one OID (CryptoPro-A is
+	// TC26 256-bit paramSetB), so a certificate and a key written by different
+	// tools could name it differently.
+	if pub.Algorithm != leafPub.Algorithm || !bytes.Equal(pub.Raw, leafPub.Raw) {
+		return errCertGOSTKeyMismatch
+	}
+
+	return nil
 }
