@@ -26,7 +26,15 @@
 //
 // # Usage
 //
-// Dial a server the same way you would with crypto/tls:
+// [Dial] returns a *[Conn] after the TLS handshake:
+//
+//	conn, err := gostls.Dial("tcp", "example.com:443", nil)
+//	if err != nil {
+//		return err
+//	}
+//	defer conn.Close()
+//
+// To bound both the dial and handshake with a context, use [Dialer.DialContext]:
 //
 //	d := &gostls.Dialer{
 //		Config: &gostls.Config{ServerName: "example.com"},
@@ -38,7 +46,8 @@
 //	}
 //	defer conn.Close()
 //
-// The returned [Conn] is a net.Conn whose handshake has already completed.
+// [Dialer.DialContext] returns a net.Conn holding a *[Conn].
+//
 // To negotiate a GOST suite, name it explicitly:
 //
 //	id, ok := gostls.LookupSuiteByName("GOST2012-KUZNYECHIK-KUZNYECHIKOMAC")

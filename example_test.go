@@ -72,6 +72,36 @@ func Example() {
 	// Output: server echoed: ping
 }
 
+// ExampleConn_ConnectionState inspects the handshake completed by Dial.
+func ExampleConn_ConnectionState() {
+	srv := newExampleServer()
+	defer srv.Close()
+
+	conn, err := gostls.Dial("tcp", srv.Addr, &gostls.Config{
+		RootCAPEMs: [][]byte{srv.CACertPEM},
+		ServerName: "test.example.com",
+		// Offer one suite so the output is independent of server preferences.
+		CipherSuites: []uint16{stdtls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+	})
+	if err != nil {
+		fmt.Println("dial:", err)
+
+		return
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	state := conn.ConnectionState()
+	fmt.Println("server name:", state.ServerName)
+	fmt.Println("TLS 1.2:", state.Version == gostls.VersionTLS12)
+	fmt.Printf("cipher suite: 0x%04X\n", state.CipherSuite)
+
+	// Output:
+	// server name: test.example.com
+	// TLS 1.2: true
+	// cipher suite: 0xC02F
+}
+
 // ExampleConfig_cipherSuites shows how to request a specific cipher suite —
 // here a GOST suite, which is registered in every build but is not offered by
 // default. Resolve the IANA ID by name and set it on Config.CipherSuites.

@@ -14,8 +14,7 @@ type Dialer struct {
 	NetDialer *net.Dialer
 
 	// Config is the TLS configuration applied to each new connection.
-	// If nil, a zero-value Config is used (which requires InsecureSkipVerify
-	// or a matching RootCAs + ServerName to succeed).
+	// If nil, the dialer uses the host from the address and the system roots.
 	Config *Config
 }
 
@@ -100,9 +99,8 @@ func ctxWithDialerDeadline(ctx context.Context, netDialer *net.Dialer) (context.
 // handshake and returns the negotiated connection. It is the shorthand entry
 // point that crypto/tls callers reach for most often.
 //
-// config may be nil, which is treated as a zero-value Config — a configuration
-// that only succeeds with InsecureSkipVerify or a matching RootCAs and
-// ServerName, so most callers do pass one.
+// With a nil config, Dial verifies the server certificate using the host
+// from addr and the system roots.
 func Dial(network, addr string, config *Config) (*Conn, error) {
 	return DialWithDialer(nil, network, addr, config)
 }

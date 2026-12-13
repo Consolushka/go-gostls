@@ -25,6 +25,19 @@ go get github.com/tarantool/go-gostls
 ```go
 import "github.com/tarantool/go-gostls"
 
+conn, err := gostls.Dial("tcp", "example.com:443", nil)
+if err != nil {
+	return err
+}
+defer conn.Close()
+```
+
+`Dial` returns a `*gostls.Conn` after the handshake. With a nil config, it
+verifies the server certificate using the host from the address and the
+system trust store. To bound both the dial and handshake with a context,
+use `Dialer.DialContext`:
+
+```go
 d := &gostls.Dialer{
 	Config: &gostls.Config{
 		ServerName: "example.com",
@@ -38,7 +51,7 @@ if err != nil {
 	return err
 }
 defer conn.Close()
-// conn is a *gostls.Conn (net.Conn); the handshake has already completed.
+// conn is a net.Conn holding a *gostls.Conn.
 ```
 
 GOST suites are registered in every build but are not offered by default.
