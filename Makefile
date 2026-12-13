@@ -23,7 +23,7 @@ export CGO_ENABLED
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test testrace coverage cover lint lint-fix fmt vet tidy \
+.PHONY: help build test testrace coverage cover lint lint-fix fmt vet tidy tidy-check \
 	fuzz codespell govulncheck deps ci
 
 help: ## Show this help
@@ -66,6 +66,9 @@ tidy: ## Tidy and verify go.mod / go.sum
 	$(GO) mod tidy
 	$(GO) mod verify
 
+tidy-check: ## Check that go.mod / go.sum are tidy, without changing them
+	$(GO) mod tidy -diff
+
 codespell: ## Spell-check the code and documentation
 	codespell
 
@@ -88,4 +91,4 @@ fuzz: ## Fuzz every target for FUZZTIME each (default 1m; e.g. FUZZTIME=10s)
 
 ## --- aggregate ---
 
-ci: lint vet test ## Run lint + vet + tests (the pre-push gate)
+ci: lint tidy-check vet test ## Run lint + tidy check + vet + tests (the pre-push gate)

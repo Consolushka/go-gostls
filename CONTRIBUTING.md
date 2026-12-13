@@ -107,6 +107,7 @@ make lint       # run golangci-lint
 make lint-fix   # apply autofixes
 make fmt        # gofmt in place
 make vet        # go vet
+make tidy-check # check that go.mod and go.sum are tidy
 ```
 
 The set of allowed imports is pinned by the `depguard` linter in
@@ -122,7 +123,7 @@ make codespell
 ## The pre-push gate
 
 ```sh
-make ci   # lint + vet + test
+make ci   # lint + tidy check + vet + test
 ```
 
 ## Code review checklist
