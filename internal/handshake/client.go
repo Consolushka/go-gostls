@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"sync"
 
 	"github.com/tarantool/go-gostcrypto/x509gost"
 
@@ -117,6 +118,9 @@ func AvailableSuites() []uint16 {
 type ClientParams struct {
 	// Rand is the source of randomness for client random and ephemeral keys.
 	Rand io.Reader
+
+	// KeyLogWriter optionally receives the NSS key log line for debugging.
+	KeyLogWriter io.Writer
 
 	// ServerName is the certificate identity, which can be an IP address.
 	ServerName string
@@ -262,6 +266,11 @@ func (c *ClientState) Handshake() error {
 	}
 
 	c.masterSecret = masterSecret
+
+	err = c.writeKeyLog()
+	if err != nil {
+		return c.fatal(record.AlertInternalError, err)
+	}
 
 	// Step 7: key expansion and protector assembly.
 	km, sendProt, recvProt, err := c.expandKeys()
@@ -436,6 +445,31 @@ func (c *ClientState) Handshake() error {
 	c.transcript.Write(buildEnvelope(TypeFinished, serverFinishedPayload))
 
 	c.done = true
+
+	return nil
+}
+
+// Independent configs can share a writer, so a per-config lock would not suffice.
+var keyLogMu sync.Mutex
+
+func (c *ClientState) writeKeyLog() error {
+	if c.params.KeyLogWriter == nil {
+		return nil
+	}
+
+	line := fmt.Appendf(nil, "CLIENT_RANDOM %x %x\n", c.clientRandom[:], c.masterSecret)
+
+	keyLogMu.Lock()
+	defer keyLogMu.Unlock()
+
+	n, err := c.params.KeyLogWriter.Write(line)
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
+
+	if err != nil {
+		return fmt.Errorf("tls: failed to write to key log: %w", err)
+	}
 
 	return nil
 }

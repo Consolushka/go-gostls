@@ -203,6 +203,15 @@ type Config struct {
 	// Override in tests to produce deterministic handshake bytes.
 	Rand io.Reader
 
+	// KeyLogWriter receives the TLS 1.2 master secret in NSS key log format
+	// (CLIENT_RANDOM) as soon as it is derived. A nil writer disables logging.
+	// Writes are serialized across connections, including those using cloned
+	// or independent Configs. A write error aborts the handshake.
+	//
+	// WARNING: Anyone with the key log can decrypt captured TLS traffic.
+	// Use only for debugging. Never enable this in production.
+	KeyLogWriter io.Writer
+
 	// MinVersion is the lowest TLS version the caller is willing to accept.
 	// Zero means "unset", which is the only value with no effect on behaviour:
 	// the handshake always negotiates TLS 1.2 regardless.
@@ -225,9 +234,9 @@ type Config struct {
 //
 // Pointer-valued and interface-valued fields are shared, not duplicated —
 // RootCAs, the x509gost certificates in GOSTRoots/GOSTIntermediates, each
-// Certificate's PrivateKey and Leaf, Rand and VerifyPeerCertificate. They are
-// configuration handed in by the caller and treated as immutable once set,
-// which is exactly how crypto/tls.Config.Clone treats its own.
+// Certificate's PrivateKey and Leaf, Rand, KeyLogWriter and VerifyPeerCertificate.
+// They are configuration handed in by the caller and treated as immutable once
+// set, which is exactly how crypto/tls.Config.Clone treats its own.
 //
 // A nil receiver clones to nil, so an unset *Config can be passed through
 // Clone without a guard at the call site.
@@ -251,6 +260,7 @@ func (c *Config) Clone() *Config {
 		InsecureSkipVerify:    c.InsecureSkipVerify,
 		VerifyPeerCertificate: c.VerifyPeerCertificate,
 		Rand:                  c.Rand,
+		KeyLogWriter:          c.KeyLogWriter,
 		MinVersion:            c.MinVersion,
 		MaxVersion:            c.MaxVersion,
 	}

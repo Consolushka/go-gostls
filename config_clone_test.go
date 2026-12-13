@@ -1,6 +1,7 @@
 package gostls_test
 
 import (
+	"bytes"
 	"crypto/x509"
 	"fmt"
 	"io"
@@ -125,6 +126,10 @@ func (f *fieldFixture) nonZeroInterface(t *testing.T, typ reflect.Type) reflect.
 		// A fresh reader per call: the value is compared by identity, like every
 		// other reference Clone shares rather than duplicates.
 		return reflect.ValueOf(strings.NewReader(fmt.Sprintf("non-zero-%d", f.next())))
+	}
+
+	if typ == reflect.TypeFor[io.Writer]() {
+		return reflect.ValueOf(new(bytes.Buffer))
 	}
 
 	t.Fatalf("no non-zero fixture for interface type %s: add one so Clone stays covered", typ)

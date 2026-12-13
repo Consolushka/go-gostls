@@ -354,6 +354,7 @@ func (c *Conn) doHandshake() error {
 	sni := hostnameInSNI(serverName)
 	params := handshake.ClientParams{
 		Rand:                  c.config.rand(),
+		KeyLogWriter:          c.config.KeyLogWriter,
 		ServerName:            serverName,
 		SNI:                   sni,
 		OfferedSuites:         offeredSuites,

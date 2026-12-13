@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `Config.KeyLogWriter` writes TLS 1.2 session secrets in NSS key log format
+  for debugging. Anyone with the log can decrypt captured traffic. Never
+  enable it in production (#9).
 - `CipherSuitesFromOpenSSL` turns an OpenSSL cipher string, such as
   Tarantool's `ssl_ciphers` or go-tlsdialer's `Ciphers`, into
   `Config.CipherSuites`: `HIGH:!aNULL:!MD5`, `ECDHE+AESGCM`, `DEFAULT`,
