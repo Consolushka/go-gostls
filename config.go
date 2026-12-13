@@ -168,9 +168,9 @@ type Config struct {
 	// certificate, that would complete an anonymous handshake.
 	Certificates []Certificate
 
-	// ServerName is the server name sent in the SNI extension and used for
-	// certificate verification. If empty and InsecureSkipVerify is false,
-	// certificate verification will fail because x509 requires a DNS name.
+	// ServerName identifies the server for certificate verification. Dial and
+	// Dialer use the host from the address if ServerName is empty. DNS names
+	// are sent in SNI without a trailing dot; IP addresses are not.
 	ServerName string
 
 	// CipherSuites specifies the list of cipher suite IDs to offer in the

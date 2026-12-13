@@ -98,19 +98,27 @@ func TestLookupSuiteByName_Unknown(t *testing.T) {
 // l.Close() when done.
 func startStdlibTLSServer(t *testing.T) net.Listener {
 	t.Helper()
+
+	return startTLSServerWithConfig(t, nil)
+}
+
+func startTLSServerWithConfig(t *testing.T, configure func(*tls.Config)) net.Listener {
+	t.Helper()
 	initTestFixtures(t)
 
 	tlsCert := tls.Certificate{
 		Certificate: [][]byte{testServerCertDER},
 		PrivateKey:  testServerKey,
 	}
-	// G402 reads MaxVersion as "too low", but pinning it is the point: the
-	// client under test speaks TLS 1.2 only, so the crypto/tls server it dials
-	// has to stay there for the handshake to happen at all.
+
+	// The client speaks TLS 1.2 only, so pin the server to that version.
 	cfg := &tls.Config{ //nolint:gosec
 		Certificates: []tls.Certificate{tlsCert},
 		MinVersion:   tls.VersionTLS12,
 		MaxVersion:   tls.VersionTLS12,
+	}
+	if configure != nil {
+		configure(cfg)
 	}
 
 	lc := &net.ListenConfig{}

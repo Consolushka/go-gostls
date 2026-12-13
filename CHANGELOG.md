@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- SNI omits IP addresses and strips trailing dots from DNS names.
+  `ConnectionState.ServerName` reports the name sent, or an empty string
+  for IP addresses. Certificate verification still checks the original
+  host, including IP addresses (#24).
 - The GOST key transport (suites `0x0081`, `0xFF85`, `0xC102`) took its UKM
   from the first eight bytes of `client_random`. RFC 9189 §4.2.4.2 and OpenSSL
   derive it from both hello randoms: the first eight bytes of the suite hash

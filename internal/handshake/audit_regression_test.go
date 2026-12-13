@@ -87,7 +87,7 @@ func TestParseCertificate_RejectsTrailingBytes(t *testing.T) {
 
 // TestRecvServerHello_RejectsUnofferedExtension covers L6: a ServerHello carrying
 // an extension the client did not offer must abort the handshake. Here the
-// client offers no SNI (ServerName == ""), so a server_name extension in the
+// client offers no SNI (an IP address), so a server_name extension in the
 // ServerHello is un-offered.
 func TestRecvServerHello_RejectsUnofferedExtension(t *testing.T) {
 	t.Parallel()
@@ -107,7 +107,7 @@ func TestRecvServerHello_RejectsUnofferedExtension(t *testing.T) {
 	c := makeClientStateForFlight(t, rec, suite)
 
 	c.params.OfferedSuites = []uint16{suiteID}
-	c.params.ServerName = "" // no SNI offered -> server_name echo is un-offered.
+	c.params.ServerName = "192.0.2.1" // Verified as an IP, not offered in SNI.
 
 	err := c.recvServerHello()
 	testutil.ErrIs(t, err, errSHUnofferedExt, "recvServerHello with un-offered extension")

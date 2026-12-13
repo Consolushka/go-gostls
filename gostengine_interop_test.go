@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -151,7 +152,7 @@ func gostServerCert(ctx context.Context, t *testing.T, openssl, conf, dir string
 	runOpenSSL(ctx, t, openssl, conf,
 		"req", "-x509", "-newkey", "gost2012_256", "-pkeyopt", "paramset:A", "-nodes",
 		"-keyout", keyPath, "-out", certPath, "-days", "1",
-		"-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+		"-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
 	)
 
 	b, err := os.ReadFile(certPath)
@@ -284,6 +285,34 @@ func gostEngineGet(ctx context.Context, t *testing.T, addr string, cfg *gostls.C
 	testutil.NoErr(t, err, "read response")
 
 	return string(page), nil
+}
+
+func TestGOSTEngineInterop_IPAddress(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	openssl, conf := gostEngineEnv(ctx, t, dir)
+	certPEM, certPath, keyPath := gostServerCert(ctx, t, openssl, conf, dir)
+	suite := gostEngineSuites[0]
+	addr := startGOSTServer(ctx, t, openssl, conf, suite.opensslCipher, certPath, keyPath)
+	cfg := &gostls.Config{
+		GOSTRoots:    gostRoots(t, certPEM),
+		CipherSuites: []uint16{suite.gostlsSuiteID},
+	}
+
+	// Dial derives 127.0.0.1 from addr. Omitting SNI must not disable
+	// verification of the IP SAN on a GOST-signed certificate.
+	_, err := gostEngineGet(ctx, t, addr, cfg)
+	testutil.NoErr(t, err, "matching GOST IP SAN")
+
+	wrong := cfg.Clone()
+
+	wrong.ServerName = "192.0.2.1"
+	_, err = gostEngineGet(ctx, t, addr, wrong)
+
+	mismatch := testutil.ErrAs[x509.HostnameError](t, err, "mismatched GOST IP SAN")
+	testutil.Equal(t, mismatch.Host, wrong.ServerName, "verified IP address")
 }
 
 // TestGOSTEngineInterop_ClientAuth authenticates the client with a certificate

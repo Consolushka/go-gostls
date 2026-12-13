@@ -34,9 +34,8 @@ type ConnectionState struct {
 	// to a name with AllSuites if you need one.
 	CipherSuite uint16
 
-	// ServerName is the name sent in SNI and verified against the certificate.
-	// It is the effective name: Config.ServerName when set, otherwise the host
-	// taken from the dial address.
+	// ServerName is the name sent in SNI. It is empty for IP addresses,
+	// even when the certificate was verified against the address.
 	ServerName string
 
 	// PeerCertificates is the chain the server sent, leaf first, in stdlib

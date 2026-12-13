@@ -118,8 +118,11 @@ type ClientParams struct {
 	// Rand is the source of randomness for client random and ephemeral keys.
 	Rand io.Reader
 
-	// ServerName is sent in the SNI extension (if non-empty).
+	// ServerName is the certificate identity, which can be an IP address.
 	ServerName string
+
+	// SNI is the DNS name to send in ClientHello, or empty to omit SNI.
+	SNI string
 
 	// OfferedSuites is the list of cipher suite IDs to offer. Must not be empty.
 	OfferedSuites []uint16
@@ -454,7 +457,7 @@ func (c *ClientState) sendClientHello() error {
 		SessionID:          nil,
 		CipherSuites:       c.params.OfferedSuites,
 		CompressionMethods: []uint8{hostNameType},
-		ServerName:         c.params.ServerName,
+		ServerName:         c.params.SNI,
 		SupportedGroups: []uint16{
 			0x001D, // X25519.
 			0x0017, // secp256r1 (P-256).
@@ -547,7 +550,7 @@ func (c *ClientState) recvServerHello() error {
 		extSignatureAlgorithms: true,
 		extRenegotiationInfo:   true,
 	}
-	if c.params.ServerName != "" {
+	if c.params.SNI != "" {
 		offeredExt[extServerName] = true
 	}
 

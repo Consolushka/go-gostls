@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -350,9 +351,11 @@ func (c *Conn) doHandshake() error {
 		return fmt.Errorf("%w: %d bytes, limit is %d", errServerNameTooLong, len(serverName), maxServerNameLen)
 	}
 
+	sni := hostnameInSNI(serverName)
 	params := handshake.ClientParams{
 		Rand:                  c.config.rand(),
 		ServerName:            serverName,
+		SNI:                   sni,
 		OfferedSuites:         offeredSuites,
 		RootCAs:               rootCAs,
 		GOSTRoots:             gostCertsParam(c.config.GOSTRoots),
@@ -369,7 +372,26 @@ func (c *Conn) doHandshake() error {
 		return err
 	}
 
-	c.publishConnectionState(state.Result(), serverName)
+	c.publishConnectionState(state.Result(), sni)
 
 	return nil
+}
+
+// RFC 6066 §3 requires a DNS name without a trailing dot. Brackets and
+// zone identifiers can be part of an IPv6 dial address.
+func hostnameInSNI(name string) string {
+	host := name
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+
+	if i := strings.LastIndexByte(host, '%'); i > 0 {
+		host = host[:i]
+	}
+
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+
+	return strings.TrimRight(name, ".")
 }

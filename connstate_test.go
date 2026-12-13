@@ -1,6 +1,10 @@
 package gostls_test
 
 import (
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net"
 	"testing"
 
@@ -151,32 +155,86 @@ func TestConnectionState_AfterFailedHandshake(t *testing.T) {
 	}
 }
 
-// TestConnectionState_ServerNameFromDialAddress checks that the state reports
-// the effective name, not just Config.ServerName. When the config leaves it
-// empty the dial address supplies it, and that is the name the certificate was
-// verified against, so that is what the caller has to be able to read back.
-func TestConnectionState_ServerNameFromDialAddress(t *testing.T) {
+func TestConnectionState_SNI(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, want string }{
+		{"", ""}, // Dial derives 127.0.0.1 from the listener address.
+		{"192.0.2.1", ""},
+		{"::1", ""},
+		{"[fe80::1%eth0]", ""},
+		{"test.example.com", "test.example.com"},
+		{"test.example.com.", "test.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			seen := make(chan string, 1)
+			ln := startTLSServerWithConfig(t, func(cfg *tls.Config) {
+				cfg.VerifyConnection = func(state tls.ConnectionState) error {
+					seen <- state.ServerName
+
+					return nil
+				}
+			})
+
+			defer func() { _ = ln.Close() }()
+
+			conn, err := gostls.Dial("tcp", ln.Addr().String(), &gostls.Config{
+				ServerName: tc.name, InsecureSkipVerify: true,
+			})
+			testutil.NoErr(t, err, "Dial")
+
+			defer func() { _ = conn.Close() }()
+
+			testutil.Equal(t, <-seen, tc.want, "ClientHello SNI")
+			testutil.Equal(t, conn.ConnectionState().ServerName, tc.want, "ConnectionState.ServerName")
+		})
+	}
+}
+
+func TestDial_MatchingIPWithoutSNI(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	leaf := *testServerCert
+
+	leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+
+	der, err := x509.CreateCertificate(rand.Reader, &leaf, testCACert, &testServerKey.PublicKey, testCAKey)
+	testutil.NoErr(t, err, "create server certificate with an IP SAN")
+
+	ln := startTLSServerWithConfig(t, func(cfg *tls.Config) {
+		cfg.Certificates[0].Certificate = [][]byte{der}
+	})
+
+	defer func() { _ = ln.Close() }()
+
+	conn, err := gostls.Dial("tcp", ln.Addr().String(), &gostls.Config{RootCAs: rootCAsForTest(t)})
+	testutil.NoErr(t, err, "Dial with matching IP SAN")
+
+	defer func() { _ = conn.Close() }()
+
+	testutil.Equal(t, conn.ConnectionState().ServerName, "", "SNI for a verified IP address")
+}
+
+func TestDial_VerifiesIPWithoutSNI(t *testing.T) {
 	t.Parallel()
 
 	ln := startStdlibTLSServer(t)
 
 	defer func() { _ = ln.Close() }()
 
-	_, port, err := net.SplitHostPort(ln.Addr().String())
-	testutil.NoErr(t, err, "SplitHostPort")
+	// The trusted certificate has a DNS SAN but no IP SAN.
+	conn, err := gostls.Dial("tcp", ln.Addr().String(), &gostls.Config{RootCAs: rootCAsForTest(t)})
+	if err == nil {
+		_ = conn.Close()
 
-	// InsecureSkipVerify, because the fixture certificate is for
-	// test.example.com and the listener is reachable only as 127.0.0.1.
-	conn, err := gostls.Dial("tcp", net.JoinHostPort("127.0.0.1", port), &gostls.Config{
-		InsecureSkipVerify: true,
-	})
-	testutil.NoErr(t, err, "Dial")
+		t.Fatal("accepted a DNS-only certificate for an IP address")
+	}
 
-	defer func() { _ = conn.Close() }()
-
-	state := conn.ConnectionState()
-
-	if state.ServerName != "127.0.0.1" {
-		t.Errorf("ServerName = %q, want the host from the dial address (%q)", state.ServerName, "127.0.0.1")
+	var mismatch x509.HostnameError
+	if !errors.As(err, &mismatch) || mismatch.Host != "127.0.0.1" {
+		t.Fatalf("expected IP address verification failure, got %v", err)
 	}
 }
