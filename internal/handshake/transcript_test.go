@@ -1,13 +1,5 @@
 package handshake_test
 
-// Phase 1 TDD red — tests for the buffer-and-replay Transcript redesign.
-//
-// On current master, Transcript.Sum takes hash.Hash (an already-instantiated
-// hash). The tests below call Sum(sha256.New) — a factory (func() hash.Hash).
-// That type mismatch causes a compile error on master; this is the intended
-// red signal. Phase 2 rewrites Transcript to match the new API and makes
-// these tests green.
-
 import (
 	"bytes"
 	"crypto/sha256"
@@ -32,6 +24,27 @@ func (fakeHash) Size() int                   { return 32 }
 func (fakeHash) BlockSize() int              { return 64 }
 
 func fakeFactory() hash.Hash { return &fakeHash{} }
+
+func TestTranscript_SumDoesNotConsumeInput(t *testing.T) {
+	t.Parallel()
+
+	tr := handshake.NewTranscript()
+	check := func(input string) {
+		t.Helper()
+
+		want := sha256.Sum256([]byte(input))
+		got, err := tr.Sum(sha256.New)
+		testutil.NoErr(t, err, "Sum")
+		testutil.EqualBytes(t, got, want[:], "transcript digest")
+	}
+
+	check("")
+	tr.Write([]byte("first"))
+	check("first")
+	check("first")
+	tr.Write([]byte("second"))
+	check("firstsecond")
+}
 
 // TestTranscript_SumReplaysAllWrittenBytes verifies that after writing three
 // chunks, Sum(sha256.New) returns the same digest as hashing the concatenation
