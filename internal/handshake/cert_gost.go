@@ -95,6 +95,11 @@ func parseAndVerifyChain(c *ClientState, rawCerts [][]byte) (*x509.Certificate, 
 		return leafCert, nil, nil
 	}
 
+	now := c.params.Time
+	if now == nil {
+		now = time.Now
+	}
+
 	if gostCert.IsGOST {
 		roots, err := extractGOSTRoots(c.params.GOSTRoots)
 		if err != nil {
@@ -119,7 +124,7 @@ func parseAndVerifyChain(c *ClientState, rawCerts [][]byte) (*x509.Certificate, 
 			GOSTRoots:         roots,
 			GOSTIntermediates: intermediates,
 			DNSName:           c.params.ServerName,
-			CurrentTime:       time.Now(),
+			CurrentTime:       now(),
 			KeyUsages:         []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		}
 
@@ -144,7 +149,7 @@ func parseAndVerifyChain(c *ClientState, rawCerts [][]byte) (*x509.Certificate, 
 		Roots:         c.params.RootCAs,
 		Intermediates: intermediates,
 		DNSName:       c.params.ServerName,
-		CurrentTime:   time.Now(),
+		CurrentTime:   now(),
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 

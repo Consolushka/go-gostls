@@ -12,6 +12,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/tarantool/go-gostcrypto/x509gost"
 
@@ -118,6 +119,9 @@ func AvailableSuites() []uint16 {
 type ClientParams struct {
 	// Rand is the source of randomness for client random and ephemeral keys.
 	Rand io.Reader
+
+	// Time supplies the certificate verification time. If nil, time.Now is used.
+	Time func() time.Time
 
 	// KeyLogWriter optionally receives the NSS key log line for debugging.
 	KeyLogWriter io.Writer

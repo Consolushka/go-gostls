@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tarantool/go-gostcrypto/x509gost"
 	"github.com/tarantool/go-gostls/internal/record"
@@ -415,6 +416,7 @@ func TestParseAndVerifyLeaf_GOST_SelfSigned(t *testing.T) {
 		params: ClientParams{
 			InsecureSkipVerify: false,
 			GOSTRoots:          []*x509gost.Certificate{gc},
+			Time:               func() time.Time { return gc.Stdlib.NotBefore },
 			// gost256_selfsigned.crt has no SAN; leave ServerName empty to skip DNS check.
 			ServerName: "",
 		},
@@ -547,6 +549,7 @@ func TestParseAndVerifyLeaf_GOSTChain_Leaf256SignedBy512(t *testing.T) {
 		params: ClientParams{
 			InsecureSkipVerify: false,
 			GOSTRoots:          []*x509gost.Certificate{ca512},
+			Time:               func() time.Time { return gc.Stdlib.NotBefore },
 			// Leaf CN is "gost256-leaf" with no SAN; leave ServerName empty to skip DNS check.
 			ServerName: "",
 		},

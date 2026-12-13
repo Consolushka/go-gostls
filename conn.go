@@ -355,6 +355,7 @@ func (c *Conn) doHandshake() error {
 	params := handshake.ClientParams{
 		Rand:                  c.config.rand(),
 		KeyLogWriter:          c.config.KeyLogWriter,
+		Time:                  c.config.Time,
 		ServerName:            serverName,
 		SNI:                   sni,
 		OfferedSuites:         offeredSuites,

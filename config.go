@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/tarantool/go-gostcrypto/x509gost"
 
@@ -212,6 +213,10 @@ type Config struct {
 	// Use only for debugging. Never enable this in production.
 	KeyLogWriter io.Writer
 
+	// Time returns the current time for server certificate verification.
+	// If nil, time.Now is used. It does not affect connection deadlines.
+	Time func() time.Time
+
 	// MinVersion is the lowest TLS version the caller is willing to accept.
 	// Zero means "unset", which is the only value with no effect on behaviour:
 	// the handshake always negotiates TLS 1.2 regardless.
@@ -232,11 +237,11 @@ type Config struct {
 // Certificates, so appending to or overwriting a clone's slices cannot be
 // observed through c.
 //
-// Pointer-valued and interface-valued fields are shared, not duplicated —
-// RootCAs, the x509gost certificates in GOSTRoots/GOSTIntermediates, each
-// Certificate's PrivateKey and Leaf, Rand, KeyLogWriter and VerifyPeerCertificate.
-// They are configuration handed in by the caller and treated as immutable once
-// set, which is exactly how crypto/tls.Config.Clone treats its own.
+// Pointers, interfaces and functions are shared, not duplicated — RootCAs,
+// the x509gost certificates in GOSTRoots/GOSTIntermediates, each Certificate's
+// PrivateKey and Leaf, Rand, Time, KeyLogWriter and VerifyPeerCertificate. They are
+// configuration handed in by the caller and treated as immutable once set,
+// which is exactly how crypto/tls.Config.Clone treats its own.
 //
 // A nil receiver clones to nil, so an unset *Config can be passed through
 // Clone without a guard at the call site.
@@ -261,6 +266,7 @@ func (c *Config) Clone() *Config {
 		VerifyPeerCertificate: c.VerifyPeerCertificate,
 		Rand:                  c.Rand,
 		KeyLogWriter:          c.KeyLogWriter,
+		Time:                  c.Time,
 		MinVersion:            c.MinVersion,
 		MaxVersion:            c.MaxVersion,
 	}

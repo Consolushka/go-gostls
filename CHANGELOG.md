@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `Config.Time` supplies the clock for certificate verification, including
+  GOST chains, without changing connection deadlines (#10).
 - `Config.KeyLogWriter` writes TLS 1.2 session secrets in NSS key log format
   for debugging. Anyone with the log can decrypt captured traffic. Never
   enable it in production (#9).
