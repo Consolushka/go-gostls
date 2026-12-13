@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [v0.2.0] - 2026-12-13
+
+Clients can now authenticate with GOST keys, load encrypted private keys and
+use OpenSSL cipher strings. The handshake also checks IP addresses without
+sending them in SNI and derives the GOST key transport UKM from both hello
+randoms.
+
+### Added
+
 - `Config.Time` supplies the clock for certificate verification, including
   GOST chains, without changing connection deadlines (#10).
 - `Config.KeyLogWriter` writes TLS 1.2 session secrets in NSS key log format
@@ -84,7 +97,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   derive it from both hello randoms: the first eight bytes of the suite hash
   over `client_random | server_random`. A server that reads the UKM from
   ClientKeyExchange, as OpenSSL with gost-engine does, accepted either value;
-  one that computes it itself failed the handshake.
+  one that computes it itself failed the handshake (#32).
 
 ## [v0.1.1] - 2026-10-30
 
