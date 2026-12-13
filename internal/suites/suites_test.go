@@ -41,18 +41,7 @@ func TestSuites_AllNamesUnique(t *testing.T) {
 	}
 }
 
-// TestSuites_Count asserts the total registered suite count and the cross-backend
-// invariant: exactly one of the two GOST backends is active at a time.
-//
-// GOST is always compiled in now (clean-room backend by default), so every
-// build registers 27 non-GOST suites plus 5 GOST suites = 32:
-//   - default / -tags openssl: the 5 pure-Go GOST suites (gost_suites.go).
-//   - -tags "openssl openssl_gost_engine": the 5 GOST engine placeholder
-//     suites (gost_suites_openssl_engine.go); the pure-Go ones are suppressed.
-//
-// Either way the count is 32.
-// Cross-backend invariant: IsGOSTBuild() XOR IsOpenSSLGostEngineBuild() must hold,
-// i.e. exactly one backend is active.
+// TestSuites_Count checks the size of the registry and its backend flags.
 func TestSuites_Count(t *testing.T) {
 	t.Parallel()
 

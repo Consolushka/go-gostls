@@ -1,6 +1,4 @@
 package suites
 
-// IsOpenSSLGostEngineBuild returns false when the openssl gost-engine
-// placeholder suite registrations are not active (i.e. not built with
-// -tags "openssl openssl_gost_engine").
+// IsOpenSSLGostEngineBuild always returns false: this module is pure Go.
 func IsOpenSSLGostEngineBuild() bool { return false }

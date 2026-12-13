@@ -1,9 +1,5 @@
-// GOST cipher suite registrations (pure-Go clean-room backend).
-// Compiled in every build EXCEPT -tags openssl_gost_engine, where the OpenSSL
-// gost-engine placeholder registrations in gost_suites_openssl_engine.go own
-// the same IANA IDs and this file would double-register them.
-// It registers two suites advertised by Tarantool-EE and one alias, plus two
-// RFC 9367 suites.
+// Every build registers the same five GOST suite IDs: two advertised by
+// Tarantool-EE, one alias and two RFC 9367 suites.
 //
 // References:
 //   - draft-chudov-cryptopro-cptls (expired) — defines 0x0081
@@ -245,7 +241,7 @@ func registerGOSTSuites() {
 	//
 	// Name uses the "IANA-" prefix to avoid the unique-name constraint in the
 	// registry and to match gost-engine 3.0.3's `openssl ciphers -V` output for
-	// 0xC102 (aligned with the openssl_gost_engine variant).
+	// 0xC102.
 	// Note: Tarantool-EE 3.5.0 advertises 0xFF85, not 0xC102 — this alias
 	// exists for forward compatibility with servers that migrate to the
 	// standardised ID.

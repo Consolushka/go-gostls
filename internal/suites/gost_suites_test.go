@@ -242,11 +242,7 @@ func TestGOST_PRF_R341194(t *testing.T) {
 	testutil.Len(t, out1, 48, "PRF R34.11-94 output")
 }
 
-// TestGOST_Suite_Count_WithGOST verifies that in the default (clean-room) build
-// the suite count is 27 (non-GOST) + 5 (0x0081, 0xFF85, 0xC102, 0xC100, 0xC101)
-// = 32. This file is excluded from the openssl_gost_engine build, where the
-// engine placeholder suites register different names and the count is asserted
-// by TestOpenSSLGostEngine_Suite_Count instead.
+// TestGOST_Suite_Count_WithGOST checks that all five GOST suites are counted.
 func TestGOST_Suite_Count_WithGOST(t *testing.T) {
 	t.Parallel()
 
