@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	gost "github.com/tarantool/go-gostcrypto"
 	"github.com/tarantool/go-gostcrypto/x509gost"
 	"github.com/tarantool/go-gostls/internal/record"
 	"github.com/tarantool/go-gostls/internal/suites"
@@ -210,11 +209,8 @@ func TestBuildGOSTExchange_GOST2001_UKMUsesSuiteHash(t *testing.T) {
 	cke, _, err := exchange.ClientKeyExchange(nil)
 	testutil.NoErr(t, err, "ClientKeyExchange")
 
-	h := gost.NewGOSTR341194CryptoProHash()
-	h.Write(c.clientRandom[:])
-	h.Write(c.serverRandom[:])
-
-	testutil.EqualBytes(t, keyTransportUKM(t, cke), h.Sum(nil)[:8], "UKM")
+	// First eight bytes of OpenSSL dgst -engine gost -md_gost94 over bytes 0x01 through 0x40.
+	testutil.EqualBytes(t, keyTransportUKM(t, cke), testutil.MustHex(t, "67976433b55b7850"), "UKM")
 }
 
 // TestBuildGOSTExchange_NonGOSTLeaf exercises the gostLeaf type-assertion error:

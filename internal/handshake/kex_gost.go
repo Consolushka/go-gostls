@@ -14,8 +14,7 @@ import (
 // It type-asserts c.gostLeaf to *x509gost.Certificate (populated by
 // parseAndVerifyLeaf when the server certificate carries a GOST public key),
 // resolves the curve from the cert's CurveOID, reads PubKeyRaw, and dispatches
-// on c.suite.KX to the appropriate VKO constructor. UKM is derived as
-// gostKeyTransportUKM describes.
+// on c.suite.KX to the appropriate key transport constructor.
 func buildGOSTExchange(c *ClientState) (ke.Exchange, error) {
 	gostCert, ok := c.gostLeaf.(*x509gost.Certificate)
 	if !ok || gostCert == nil {
@@ -28,13 +27,12 @@ func buildGOSTExchange(c *ClientState) (ke.Exchange, error) {
 	}
 
 	pubRaw := gostCert.PubKeyRaw
-	ukm := gostKeyTransportUKM(c)
 
 	switch c.suite.KX {
 	case suites.KexGOST2001:
-		return ke.NewVKOGost2001Exchange(curve, gostCert.SPKIAlgorithmDER, pubRaw, ukm)
+		return ke.NewVKOGost2001Exchange(curve, gostCert.SPKIAlgorithmDER, pubRaw, gostKeyTransportUKM(c))
 	case suites.KexGOST2012_256:
-		return ke.NewVKOGost2012_256Exchange(curve, gostCert.SPKIAlgorithmDER, pubRaw, ukm)
+		return ke.NewVKOGost2012_256Exchange(curve, gostCert.SPKIAlgorithmDER, pubRaw, gostKeyTransportUKM(c))
 	case suites.KexGOST2018_256:
 		return buildGOST2018Exchange(c)
 	case suites.KexRSA, suites.KexDHE, suites.KexECDHE:

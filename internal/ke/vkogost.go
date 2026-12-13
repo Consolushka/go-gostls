@@ -8,20 +8,15 @@ package ke
 // with GOST R 34.10-2001 or GOST R 34.10-2012). This is analogous to RSA
 // key exchange where the encryption key comes from the certificate.
 //
-// Pre-master secret derivation (RFC 9189 §4.1):
-//
-//	pre_master_secret = VKO(client_ephemeral_private, server_cert_public, UKM)
-//
 // UKM (User Keying Material) = first 8 bytes of HASH(client_random |
 // server_random) per RFC 9189 §4.2.4.2; the caller derives it. A server built
 // on gost-engine reads the UKM from the message and accepts any value, so only
 // a server that computes it itself notices a wrong one.
 //
-// ClientKeyExchange body format (RFC 9189 §4.1 and gost-engine's
-// pkey_GOST_ECcp_encrypt in tmp/engine/gost_ec_keyx.c): both VKO2001 and
-// VKO2012_256 suites send a GOST_KEY_TRANSPORT-wrapped CKE. The 32-byte
-// premaster is a fresh random value wrapped via CryptoPro key wrap under the
-// VKO-derived shared key. The cipher OID and S-box differ:
+// VKO derives the key-encryption key (KEK), not the premaster secret.
+// The client generates a random 32-byte premaster secret and wraps it
+// under the KEK using CryptoPro key wrap. Both suites send the result in
+// a GOST_KEY_TRANSPORT structure. The cipher OID and S-box differ:
 //
 //	VKO2001 (0x0081):           id-Gost28147-89-CryptoPro-A-ParamSet, SboxCryptoProA
 //	VKO2012_256 (0xFF85, etc.): id-tc26-gost-28147-param-Z,           SboxTC26Z
