@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- Only the first entry in `Config.Certificates` is validated. An invalid
+  later entry no longer prevents a connection, since the client never offers
+  it (#25).
 - SNI omits IP addresses and strips trailing dots from DNS names.
   `ConnectionState.ServerName` reports the name sent, or an empty string
   for IP addresses. Certificate verification still checks the original

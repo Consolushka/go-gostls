@@ -143,9 +143,10 @@ type Config struct {
 	// Certificates contains client certificates for mutual TLS (mTLS) client
 	// authentication. When the server sends a CertificateRequest during the
 	// handshake, the first entry in this slice is offered, chain included.
+	// Later entries are ignored, even if the first entry is unusable.
 	//
-	// Each Certificate.PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey
-	// on P-256, P-384 or P-521, or a GOST R 34.10-2012 *x509gost.PrivateKey;
+	// Its PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey on P-256,
+	// P-384 or P-521, or a GOST R 34.10-2012 *x509gost.PrivateKey;
 	// any other type or curve, and a GOST R 34.10-2001 key, causes Handshake()
 	// to return a hard error. So does an empty Certificate chain or an empty
 	// entry within it, and a GOST key that does not match its leaf
@@ -408,8 +409,7 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// clientCerts validates Config.Certificates and converts them to
-// []handshake.ClientCertificate.
+// clientCerts validates and converts the only entry the handshake offers.
 //
 // Validation rules (hard errors — fail loud at handshake start):
 //   - PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST
@@ -433,66 +433,62 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 		return nil, nil
 	}
 
-	result := make([]handshake.ClientCertificate, 0, len(c.Certificates))
-	for i, cert := range c.Certificates {
-		// Validate key type.
-		switch key := cert.PrivateKey.(type) {
-		case *rsa.PrivateKey:
-			// OK.
-		case *ecdsa.PrivateKey:
-			if !supportedClientCurve(key.Curve) {
-				return nil, fmt.Errorf(
-					"tls: Certificates[%d].PrivateKey curve %s: %w", i, curveName(key.Curve), errCertUnsupportedCurve,
-				)
-			}
-		case *x509gost.PrivateKey:
-			// Checked against the leaf below, once the chain is known to be
-			// non-empty.
-		default:
+	cert := c.Certificates[0]
+
+	switch key := cert.PrivateKey.(type) {
+	case *rsa.PrivateKey:
+		// OK.
+	case *ecdsa.PrivateKey:
+		if !supportedClientCurve(key.Curve) {
 			return nil, fmt.Errorf(
-				"tls: Certificates[%d].PrivateKey type %T: %w", i, cert.PrivateKey, errCertUnsupportedKeyType,
+				"tls: Certificates[0].PrivateKey curve %s: %w", curveName(key.Curve), errCertUnsupportedCurve,
 			)
 		}
-
-		// The chain is what gets emitted on the wire; validate unconditionally,
-		// regardless of whether Leaf is pre-parsed. An empty entry would
-		// otherwise produce a malformed zero-length certificate entry (RFC 5246
-		// §7.4.2 requires each entry in the list to be at least 1 byte).
-		if len(cert.Certificate) == 0 {
-			return nil, fmt.Errorf("tls: Certificates[%d]: %w", i, errCertEmptyChain)
-		}
-
-		for j, der := range cert.Certificate {
-			if len(der) == 0 {
-				return nil, fmt.Errorf("tls: Certificates[%d].Certificate[%d]: %w", i, j, errCertEmptyChainEntry)
-			}
-		}
-
-		// Unconditional: gating this on Leaf being nil would let the presence of
-		// an inspection-only field decide whether the bytes headed for the wire
-		// are checked at all. crypto/tls populates Leaf from X509KeyPair, so a
-		// ported config arrives with it set — exactly the case where a mismatched
-		// or truncated chain would otherwise sail past and fail at the peer as an
-		// opaque alert.
-		_, err := x509.ParseCertificate(cert.Certificate[0])
-		if err != nil {
-			return nil, fmt.Errorf("tls: Certificates[%d].Certificate[0]: %w", i, err)
-		}
-
-		if gostKey, ok := cert.PrivateKey.(*x509gost.PrivateKey); ok {
-			err := checkGOSTClientKey(gostKey, cert.Certificate[0])
-			if err != nil {
-				return nil, fmt.Errorf("tls: Certificates[%d]: %w", i, err)
-			}
-		}
-
-		result = append(result, handshake.ClientCertificate{
-			RawChain:   cert.Certificate,
-			PrivateKey: cert.PrivateKey,
-		})
+	case *x509gost.PrivateKey:
+		// Checked against the leaf below, once the chain is known to be
+		// non-empty.
+	default:
+		return nil, fmt.Errorf(
+			"tls: Certificates[0].PrivateKey type %T: %w", cert.PrivateKey, errCertUnsupportedKeyType,
+		)
 	}
 
-	return result, nil
+	// The chain is what gets emitted on the wire; validate unconditionally,
+	// regardless of whether Leaf is pre-parsed. An empty entry would
+	// otherwise produce a malformed zero-length certificate entry (RFC 5246
+	// §7.4.2 requires each entry in the list to be at least 1 byte).
+	if len(cert.Certificate) == 0 {
+		return nil, fmt.Errorf("tls: Certificates[0]: %w", errCertEmptyChain)
+	}
+
+	for j, der := range cert.Certificate {
+		if len(der) == 0 {
+			return nil, fmt.Errorf("tls: Certificates[0].Certificate[%d]: %w", j, errCertEmptyChainEntry)
+		}
+	}
+
+	// Unconditional: gating this on Leaf being nil would let the presence of
+	// an inspection-only field decide whether the bytes headed for the wire
+	// are checked at all. crypto/tls populates Leaf from X509KeyPair, so a
+	// ported config arrives with it set — exactly the case where a mismatched
+	// or truncated chain would otherwise sail past and fail at the peer as an
+	// opaque alert.
+	_, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("tls: Certificates[0].Certificate[0]: %w", err)
+	}
+
+	if gostKey, ok := cert.PrivateKey.(*x509gost.PrivateKey); ok {
+		err := checkGOSTClientKey(gostKey, cert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("tls: Certificates[0]: %w", err)
+		}
+	}
+
+	return []handshake.ClientCertificate{{
+		RawChain:   cert.Certificate,
+		PrivateKey: cert.PrivateKey,
+	}}, nil
 }
 
 // supportedClientCurve reports whether an ECDSA client key on curve can sign a

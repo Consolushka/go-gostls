@@ -952,6 +952,54 @@ func TestClient_Config_ClientCerts_GOSTKeyRejected(t *testing.T) {
 	}
 }
 
+func TestDial_OnlyValidatesFirstClientCertificate(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	key, der := newTestClientECDSACert(t, elliptic.P256())
+	valid := gostls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	invalid := gostls.Certificate{}
+	seen := make(chan []*x509.Certificate, 1)
+	ln := startTLSServerWithConfig(t, func(cfg *tls.Config) {
+		cfg.ClientAuth = tls.RequireAnyClientCert
+		cfg.VerifyConnection = func(state tls.ConnectionState) error {
+			seen <- state.PeerCertificates
+
+			return nil
+		}
+	})
+
+	defer func() { _ = ln.Close() }()
+
+	cfg := &gostls.Config{
+		ServerName:   "test.example.com",
+		RootCAs:      rootCAsForTest(t),
+		Certificates: []gostls.Certificate{valid, invalid},
+	}
+	conn, err := gostls.Dial("tcp", ln.Addr().String(), cfg)
+	testutil.NoErr(t, err, "Dial with an unused invalid certificate")
+
+	_ = conn.Close()
+
+	peer := <-seen
+	testutil.Len(t, peer, 1, "client chain")
+	testutil.EqualBytes(t, peer[0].Raw, der, "first certificate")
+
+	// The second entry must not become a fallback for an invalid first one.
+	bad := cfg.Clone()
+
+	bad.Certificates = []gostls.Certificate{invalid, valid}
+
+	other, err := gostls.Dial("tcp", ln.Addr().String(), bad)
+	if err == nil {
+		_ = other.Close()
+
+		t.Fatal("accepted an invalid first certificate")
+	}
+
+	testutil.ErrContains(t, err, "Certificates[0]", "invalid first certificate")
+}
+
 // TestClient_Config_ClientCerts_InvalidKeyType tests that clientCerts() returns
 // a hard error for unsupported key types, surfaced at handshake start.
 func TestClient_Config_ClientCerts_InvalidKeyType(t *testing.T) {
