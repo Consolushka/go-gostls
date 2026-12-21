@@ -14,8 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tarantool/go-gostcrypto/x509gost"
-
 	"github.com/tarantool/go-gostls/internal/ke"
 	"github.com/tarantool/go-gostls/internal/record"
 	"github.com/tarantool/go-gostls/internal/suites"
@@ -31,7 +29,7 @@ type ClientCertificate struct {
 	RawChain [][]byte
 	// PrivateKey is the private key corresponding to the leaf certificate's
 	// public key. Must be *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST
-	// R 34.10-2012 *x509gost.PrivateKey.
+	// R 34.10-2012 crypto.Signer.
 	PrivateKey crypto.PrivateKey
 }
 
@@ -165,6 +163,10 @@ type ClientParams struct {
 	// RFC 5246 §7.4.6). If the server offers no signature algorithm the first
 	// entry's key can sign with, the handshake fails.
 	Certificates []ClientCertificate
+
+	// RequireClientCertificate rejects a missing CertificateRequest. The
+	// caller validates that Certificates is non-empty when this is set.
+	RequireClientCertificate bool
 }
 
 // ClientState holds the mutable state for a client handshake.
@@ -257,6 +259,10 @@ func (c *ClientState) Handshake() error {
 		return err
 	}
 
+	if c.params.RequireClientCertificate && c.certReq == nil {
+		return c.fatal(record.AlertHandshakeFailure, ErrClientCertNotRequested)
+	}
+
 	// Step 5: build the Exchange and compute pre-master secret.
 	preMaster, ckeBody, err := c.computeKeyExchange(serverCert, serverKeyExchParams, serverCertMsg.RawCerts)
 	if err != nil {
@@ -293,20 +299,11 @@ func (c *ClientState) Handshake() error {
 	c.layer.BufferWrites()
 
 	// Step 7.5: if the server sent a CertificateRequest, emit client Certificate
-	// (possibly empty). selectClientSigAlg is called once here; sendClientCertificate
-	// uses the same result internally. If a non-empty cert was sent, record the
-	// chosen alg for Step 8.5.
+	// (possibly empty). Keep the selected algorithm for CertificateVerify.
 	if c.certReq != nil {
-		alg, _ := c.selectClientSigAlg()
-
-		sent, err := c.sendClientCertificate()
+		c.clientCertSent, err = c.sendClientCertificate()
 		if err != nil {
 			return err
-		}
-
-		if sent {
-			c.clientCertSent = true
-			c.clientSigAlg = alg
 		}
 	}
 
@@ -1078,7 +1075,7 @@ func hashForSigAlg(hashByte uint8) (crypto.Hash, error) {
 //   - *ecdsa.PrivateKey with P-256 → {hash 0x04, sig 0x03} (sha256+ecdsa)
 //   - *ecdsa.PrivateKey with P-384 → {hash 0x05, sig 0x03} (sha384+ecdsa)
 //   - *ecdsa.PrivateKey with P-521 → {hash 0x06, sig 0x03} (sha512+ecdsa)
-//   - *x509gost.PrivateKey, GOST R 34.10-2012: 256-bit → 0x0840 or 0xeeee;
+//   - crypto.Signer with a GOST R 34.10-2012 public key: 256-bit → 0x0840 or 0xeeee;
 //     512-bit → 0x0841 or 0xefef
 //
 // Returns (alg, true) on match; (zero, false) when no match is possible.
@@ -1110,7 +1107,7 @@ func (c *ClientState) selectClientSigAlg() (SigAndHash, bool) {
 			}
 
 			return false
-		case *x509gost.PrivateKey:
+		case crypto.Signer:
 			return gostKeyFits(k, alg)
 		default:
 			return false
@@ -1158,7 +1155,7 @@ func (c *ClientState) sendClientCertificate() (sent bool, err error) {
 		// Empty Certificate — legal per RFC 5246 §7.4.6.
 		certMsg = &Certificate{}
 	} else {
-		_, algOK := c.selectClientSigAlg()
+		alg, algOK := c.selectClientSigAlg()
 		if !algOK {
 			var offered []SigAndHash
 			if c.certReq != nil {
@@ -1169,6 +1166,7 @@ func (c *ClientState) sendClientCertificate() (sent bool, err error) {
 				errNoClientSigAlg, describeClientKey(c.params.Certificates[0].PrivateKey), formatSigAlgs(offered)))
 		}
 
+		c.clientSigAlg = alg
 		certMsg = &Certificate{
 			RawCerts: c.params.Certificates[0].RawChain,
 		}
@@ -1203,16 +1201,13 @@ func describeClientKey(key crypto.PrivateKey) string {
 		}
 
 		return "ECDSA " + k.Params().Name
-	case *x509gost.PrivateKey:
-		bits := gostKeyBits(k)
-		if bits == 0 {
-			return "GOST R 34.10-2001"
+	case crypto.Signer:
+		if bits := gostKeyBits(k); bits != 0 {
+			return fmt.Sprintf("GOST R 34.10-2012 %d-bit", bits)
 		}
-
-		return fmt.Sprintf("GOST R 34.10-2012 %d-bit", bits)
-	default:
-		return fmt.Sprintf("%T", key)
 	}
+
+	return fmt.Sprintf("%T", key)
 }
 
 // sendCertificateVerify signs the current transcript with the client's private
@@ -1229,7 +1224,7 @@ func (c *ClientState) sendCertificateVerify(alg SigAndHash) error {
 		err error
 	)
 
-	if gostKey, ok := key.(*x509gost.PrivateKey); ok {
+	if gostKey, ok := key.(crypto.Signer); ok && gostSigAlgKeyBits(alg) != 0 {
 		sig, err = c.signGOSTCertificateVerify(gostKey, alg)
 	} else {
 		sig, err = c.signCertificateVerify(key, alg)

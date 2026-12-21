@@ -95,6 +95,15 @@ if err != nil {
 cfg.Certificates = []gostls.Certificate{cert}
 ```
 
+Setting `Certificates` alone lets the server omit the certificate request.
+Set `cfg.RequireClientCertificate = true` to fail the handshake in that case.
+Use `errors.Is(err, gostls.ErrClientCertNotRequested)` to distinguish a missing
+request from other handshake failures.
+
+If presentation is optional, check `conn.ConnectionState().ClientCertificateSent`
+once the handshake succeeds. Neither API tells you whether the server verified
+the chain.
+
 ## Documentation
 
 Full API reference:

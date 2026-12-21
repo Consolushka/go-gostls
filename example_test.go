@@ -95,11 +95,51 @@ func ExampleConn_ConnectionState() {
 	fmt.Println("server name:", state.ServerName)
 	fmt.Println("TLS 1.2:", state.Version == gostls.VersionTLS12)
 	fmt.Printf("cipher suite: 0x%04X\n", state.CipherSuite)
+	fmt.Println("client certificate sent:", state.ClientCertificateSent)
 
 	// Output:
 	// server name: test.example.com
 	// TLS 1.2: true
 	// cipher suite: 0xC02F
+	// client certificate sent: false
+}
+
+// ExampleConfig_requireClientCertificate refuses to proceed when the server
+// does not ask for a client certificate.
+func ExampleConfig_requireClientCertificate() {
+	srv := newExampleServer()
+	defer srv.Close()
+
+	cert, err := gostls.LoadX509KeyPair("testdata/keypair/gost256.crt", "testdata/privatekey/gost256.pk8.pem")
+	if err != nil {
+		fmt.Println("load:", err)
+
+		return
+	}
+
+	conn, err := gostls.Dial("tcp", srv.Addr, &gostls.Config{
+		RootCAPEMs:               [][]byte{srv.CACertPEM},
+		ServerName:               "test.example.com",
+		Certificates:             []gostls.Certificate{cert},
+		RequireClientCertificate: true,
+	})
+	if errors.Is(err, gostls.ErrClientCertNotRequested) {
+		fmt.Println("server did not request a client certificate")
+
+		return
+	}
+
+	if err != nil {
+		fmt.Println("dial:", err)
+
+		return
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	fmt.Println(conn.ConnectionState().ClientCertificateSent)
+
+	// Output: server did not request a client certificate
 }
 
 // ExampleConfig_cipherSuites shows how to request a specific cipher suite —

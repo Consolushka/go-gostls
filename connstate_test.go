@@ -1,6 +1,7 @@
 package gostls_test
 
 import (
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -153,6 +154,86 @@ func TestConnectionState_AfterFailedHandshake(t *testing.T) {
 	if state.PeerCertificates != nil {
 		t.Errorf("PeerCertificates = %v after a failed handshake, want nil", state.PeerCertificates)
 	}
+}
+
+func TestConnectionState_ClientCertificateSent(t *testing.T) {
+	t.Parallel()
+	initTestFixtures(t)
+
+	clientKey, clientDER := newTestClientECDSACert(t, elliptic.P256())
+	config := &gostls.Config{
+		RootCAs:      rootCAsForTest(t),
+		ServerName:   "test.example.com",
+		Certificates: []gostls.Certificate{{Certificate: [][]byte{clientDER}, PrivateKey: clientKey}},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		clientAuth tls.ClientAuthType
+		want       bool
+	}{
+		{"required", tls.RequireAnyClientCert, true},
+		{"not requested", tls.NoClientCert, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln := startTLSServerWithConfig(t, func(cfg *tls.Config) {
+				cfg.ClientAuth = tc.clientAuth
+			})
+
+			defer func() { _ = ln.Close() }()
+
+			conn, err := gostls.Dial("tcp", ln.Addr().String(), config)
+			testutil.NoErr(t, err, "Dial")
+
+			defer func() { _ = conn.Close() }()
+
+			testutil.Equal(t, conn.ConnectionState().ClientCertificateSent, tc.want, "ClientCertificateSent")
+		})
+	}
+}
+
+func TestConnectionState_RejectedClientCertificate(t *testing.T) {
+	t.Parallel()
+
+	key, der := newTestClientECDSACert(t, elliptic.P256())
+	received := make(chan int, 1)
+	errRejected := errors.New("reject client certificate")
+	ln := startTLSServerWithConfig(t, func(cfg *tls.Config) {
+		cfg.ClientAuth = tls.RequireAnyClientCert
+		cfg.VerifyConnection = func(state tls.ConnectionState) error {
+			received <- len(state.PeerCertificates)
+			return errRejected
+		}
+	})
+
+	defer func() { _ = ln.Close() }()
+
+	raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	testutil.NoErr(t, err, "dial")
+
+	defer func() { _ = raw.Close() }()
+
+	conn := gostls.NewConn(withDeadline(raw), &gostls.Config{
+		RootCAs:      rootCAsForTest(t),
+		ServerName:   "test.example.com",
+		Certificates: []gostls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	})
+
+	err = conn.Handshake()
+	testutil.ErrContains(t, err, "remote error", "server rejected certificate")
+
+	select {
+	case n := <-received:
+		testutil.Equal(t, n, 1, "certificates received by server")
+	default:
+		t.Fatal("server never received the client certificate")
+	}
+
+	state := conn.ConnectionState()
+	testutil.NotOk(t, state.HandshakeComplete, "failed handshake")
+	testutil.NotOk(t, state.ClientCertificateSent, "failed handshake must not publish state")
 }
 
 func TestConnectionState_SNI(t *testing.T) {

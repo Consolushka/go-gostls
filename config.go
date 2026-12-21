@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"time"
 
@@ -19,6 +21,11 @@ import (
 
 	"github.com/tarantool/go-gostls/internal/handshake"
 )
+
+// ErrClientCertNotRequested is returned when [Config.RequireClientCertificate]
+// is set and the server does not request a client certificate. Use [errors.Is]
+// to distinguish this from a missing client key or an incompatible request.
+var ErrClientCertNotRequested = handshake.ErrClientCertNotRequested
 
 // Sentinel errors for static err113 compliance.
 var (
@@ -33,7 +40,7 @@ var (
 	// errCertUnsupportedKeyType is wrapped with cert index and key type.
 	errCertUnsupportedKeyType = errors.New(
 		"tls: Certificates: PrivateKey has unsupported type; " +
-			"want *rsa.PrivateKey, *ecdsa.PrivateKey or *x509gost.PrivateKey",
+			"want *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST crypto.Signer",
 	)
 	// errCertUnsupportedCurve is wrapped with the cert index and the curve: no
 	// TLS 1.2 signature algorithm here signs with an ECDSA key on any other
@@ -54,6 +61,7 @@ var (
 	errCertGOSTKeyMismatch = errors.New(
 		"tls: Certificates: GOST private key does not match the leaf certificate's public key",
 	)
+	errClientCertificateRequired = errors.New("tls: Config.RequireClientCertificate requires a client certificate")
 	// errCertEmptyChain is wrapped with the cert index.
 	errCertEmptyChain = errors.New("tls: Certificates: Certificate chain is empty")
 	// errCertEmptyChainEntry is wrapped with the cert index and the chain index.
@@ -93,10 +101,15 @@ type Certificate struct {
 	// public key. Required when using mutual TLS (client authentication).
 	//
 	// It must be a *rsa.PrivateKey, a *ecdsa.PrivateKey on P-256, P-384 or
-	// P-521, or a GOST R 34.10-2012 *x509gost.PrivateKey with a 256-bit or
-	// 512-bit key, such as x509gost.ParsePKCS8PrivateKey returns for a key
-	// written by OpenSSL with the GOST engine. A GOST key must match the leaf
-	// certificate, which is checked at handshake start.
+	// P-521, or a crypto.Signer whose Public method returns a *x509gost.PublicKey
+	// for GOST R 34.10-2012 (256 or 512 bits) matching the leaf certificate.
+	// A *x509gost.PrivateKey implements this contract. Sign receives the
+	// Streebog digest in hash.Hash.Sum order and crypto.Hash(0) as opts.
+	// It must return s || r, each half big-endian, as in a GOST X.509 signature.
+	// External signers are supported only for GOST. Public and Sign run
+	// synchronously: dial deadlines cannot interrupt them. Set timeouts on
+	// external key store operations. A signer shared by a Config and its
+	// clones must support concurrent calls from parallel handshakes.
 	PrivateKey crypto.PrivateKey
 
 	// Leaf is the parsed leaf certificate, i.e. Certificate[0]. It is optional,
@@ -146,15 +159,14 @@ type Config struct {
 	// handshake, the first entry in this slice is offered, chain included.
 	// Later entries are ignored, even if the first entry is unusable.
 	//
-	// Its PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey on P-256,
-	// P-384 or P-521, or a GOST R 34.10-2012 *x509gost.PrivateKey;
-	// any other type or curve, and a GOST R 34.10-2001 key, causes Handshake()
+	// Its PrivateKey must meet the requirements of Certificate.PrivateKey.
+	// An unsupported key type or curve, including a GOST R 34.10-2001 key, causes Handshake()
 	// to return a hard error. So does an empty Certificate chain or an empty
 	// entry within it, and a GOST key that does not match its leaf
 	// certificate.
 	//
-	// The CertificateVerify is signed with the first algorithm the server's
-	// CertificateRequest offers for the key:
+	// CertificateVerify uses the first locally preferred algorithm that the
+	// server offers for the key:
 	//   - RSA: rsa_pkcs1_sha256 or rsa_pkcs1_sha384;
 	//   - ECDSA: ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 or
 	//     ecdsa_secp521r1_sha512, the one that matches the key's curve;
@@ -169,6 +181,13 @@ type Config struct {
 	// never silently dropped: against a server that only requests a
 	// certificate, that would complete an anonymous handshake.
 	Certificates []Certificate
+
+	// RequireClientCertificate makes the handshake fail if the client cannot
+	// present a certificate. Certificates must be non-empty. If the server
+	// omits the request, the handshake fails with [ErrClientCertNotRequested].
+	// The default allows the server to omit the request. Presentation does
+	// not guarantee that the server verified the chain.
+	RequireClientCertificate bool
 
 	// ServerName identifies the server for certificate verification. Dial and
 	// Dialer use the host from the address if ServerName is empty. DNS names
@@ -255,20 +274,21 @@ func (c *Config) Clone() *Config {
 	// original — whereas an exhaustive literal leaves the field zero, which is
 	// what the field sweep in config_clone_test.go detects.
 	return &Config{
-		RootCAs:               c.RootCAs,
-		RootCAPEMs:            cloneByteSlices(c.RootCAPEMs),
-		GOSTRoots:             slices.Clone(c.GOSTRoots),
-		GOSTIntermediates:     slices.Clone(c.GOSTIntermediates),
-		Certificates:          cloneCertificates(c.Certificates),
-		ServerName:            c.ServerName,
-		CipherSuites:          slices.Clone(c.CipherSuites),
-		InsecureSkipVerify:    c.InsecureSkipVerify,
-		VerifyPeerCertificate: c.VerifyPeerCertificate,
-		Rand:                  c.Rand,
-		KeyLogWriter:          c.KeyLogWriter,
-		Time:                  c.Time,
-		MinVersion:            c.MinVersion,
-		MaxVersion:            c.MaxVersion,
+		RootCAs:                  c.RootCAs,
+		RootCAPEMs:               cloneByteSlices(c.RootCAPEMs),
+		GOSTRoots:                slices.Clone(c.GOSTRoots),
+		GOSTIntermediates:        slices.Clone(c.GOSTIntermediates),
+		Certificates:             cloneCertificates(c.Certificates),
+		RequireClientCertificate: c.RequireClientCertificate,
+		ServerName:               c.ServerName,
+		CipherSuites:             slices.Clone(c.CipherSuites),
+		InsecureSkipVerify:       c.InsecureSkipVerify,
+		VerifyPeerCertificate:    c.VerifyPeerCertificate,
+		Rand:                     c.Rand,
+		KeyLogWriter:             c.KeyLogWriter,
+		Time:                     c.Time,
+		MinVersion:               c.MinVersion,
+		MaxVersion:               c.MaxVersion,
 	}
 }
 
@@ -425,11 +445,21 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// validatedGOSTSigner keeps algorithm selection and signing tied to the
+// public key checked against the leaf, without further key store lookups.
+type validatedGOSTSigner struct {
+	crypto.Signer
+
+	pub *x509gost.PublicKey
+}
+
+func (s validatedGOSTSigner) Public() crypto.PublicKey { return s.pub }
+
 // clientCerts validates and converts the only entry the handshake offers.
 //
 // Validation rules (hard errors — fail loud at handshake start):
 //   - PrivateKey must be *rsa.PrivateKey, *ecdsa.PrivateKey or a GOST
-//     R 34.10-2012 *x509gost.PrivateKey.
+//     R 34.10-2012 crypto.Signer.
 //   - An ECDSA key must be on P-256, P-384 or P-521, the curves a TLS 1.2
 //     signature algorithm here exists for: a key on any other curve could
 //     never sign a CertificateVerify.
@@ -443,15 +473,26 @@ func (c *Config) rootCAPool() (*x509.CertPool, error) {
 //     the caller believes the leaf to be, the chain is what the peer will
 //     actually receive, and only the second one can be wrong on the wire.
 //
-// Returns (nil, nil) when Certificates is empty.
+// Returns (nil, nil) when Certificates is empty and presentation is optional.
 func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 	if len(c.Certificates) == 0 {
+		if c.RequireClientCertificate {
+			return nil, errClientCertificateRequired
+		}
+
 		return nil, nil
 	}
 
 	cert := c.Certificates[0]
 
-	switch key := cert.PrivateKey.(type) {
+	signer, ok := cert.PrivateKey.(crypto.Signer)
+	if !ok || nilSigner(signer) {
+		return nil, unsupportedClientKey(cert.PrivateKey)
+	}
+
+	var gostPub *x509gost.PublicKey
+
+	switch key := signer.(type) {
 	case *rsa.PrivateKey:
 		// OK.
 	case *ecdsa.PrivateKey:
@@ -460,13 +501,14 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 				"tls: Certificates[0].PrivateKey curve %s: %w", curveName(key.Curve), errCertUnsupportedCurve,
 			)
 		}
-	case *x509gost.PrivateKey:
-		// Checked against the leaf below, once the chain is known to be
-		// non-empty.
+	case ed25519.PrivateKey, *ed25519.PrivateKey:
+		// Ed25519 is unsupported and Public panics on a short key.
+		return nil, unsupportedClientKey(key)
 	default:
-		return nil, fmt.Errorf(
-			"tls: Certificates[0].PrivateKey type %T: %w", cert.PrivateKey, errCertUnsupportedKeyType,
-		)
+		gostPub = gostPublicKey(signer)
+		if gostPub == nil {
+			return nil, unsupportedClientKey(key)
+		}
 	}
 
 	// The chain is what gets emitted on the wire; validate unconditionally,
@@ -494,17 +536,30 @@ func (c *Config) clientCerts() ([]handshake.ClientCertificate, error) {
 		return nil, fmt.Errorf("tls: Certificates[0].Certificate[0]: %w", err)
 	}
 
-	if gostKey, ok := cert.PrivateKey.(*x509gost.PrivateKey); ok {
-		err := checkGOSTClientKey(gostKey, cert.Certificate[0])
+	if gostPub != nil {
+		err := checkGOSTClientKey(gostPub, cert.Certificate[0])
 		if err != nil {
 			return nil, fmt.Errorf("tls: Certificates[0]: %w", err)
 		}
+
+		signer = validatedGOSTSigner{Signer: signer, pub: gostPub}
 	}
 
 	return []handshake.ClientCertificate{{
 		RawChain:   cert.Certificate,
-		PrivateKey: cert.PrivateKey,
+		PrivateKey: signer,
 	}}, nil
+}
+
+func unsupportedClientKey(key crypto.PrivateKey) error {
+	return fmt.Errorf("tls: Certificates[0].PrivateKey type %T: %w", key, errCertUnsupportedKeyType)
+}
+
+// A typed nil pointer still satisfies crypto.Signer.
+func nilSigner(signer crypto.Signer) bool {
+	v := reflect.ValueOf(signer)
+
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 // supportedClientCurve reports whether an ECDSA client key on curve can sign a
@@ -530,12 +585,7 @@ func curveName(curve elliptic.Curve) string {
 
 // checkGOSTClientKey checks that key is a GOST R 34.10-2012 key and belongs to
 // the leaf certificate leafDER.
-func checkGOSTClientKey(key *x509gost.PrivateKey, leafDER []byte) error {
-	pub, ok := key.Public().(*x509gost.PublicKey)
-	if !ok {
-		return fmt.Errorf("%w: public key type %T", errCertUnsupportedKeyType, key.Public())
-	}
-
+func checkGOSTClientKey(pub *x509gost.PublicKey, leafDER []byte) error {
 	if pub.Algorithm == x509gost.AlgoR341001 {
 		return errCertGOST2001Key
 	}
